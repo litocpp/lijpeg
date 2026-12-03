@@ -150,6 +150,45 @@ auto four_component_frame(Option<u8> adobe_transform, bool progressive) -> Vec<u
     append_end(jpeg);
     return jpeg;
 }
+
+auto subsampled_frame(unsigned horizontal, unsigned vertical, slice<u8> entropy) -> Vec<u8> {
+    auto jpeg = copy_bytes("\xff\xd8"_bytes);
+    append_quantizer(jpeg, 8);
+    auto frame = copy_bytes("\x08\x00\x05\x00\x0d\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"_bytes);
+    frame[usize(7)] = u8(horizontal * 16 + vertical);
+    append_segment(jpeg, 0xc0, frame.as_slice());
+    append_table(jpeg, 0x00, "\x01"_bytes, "\x00"_bytes);
+    append_table(jpeg, 0x10, "\x00\x02"_bytes, "\x00\x06"_bytes);
+    append_segment(jpeg, 0xda, "\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00"_bytes);
+    // Y and Cr are constant. The first two Cb AC coefficients are 48 and -48.
+    jpeg.extend_from_slice(entropy);
+    append_end(jpeg);
+    return jpeg;
+}
+
+auto gray_dc_frame(bool progressive) -> Vec<u8> {
+    auto jpeg = copy_bytes("\xff\xd8"_bytes);
+    append_quantizer(jpeg, 8);
+    append_segment(jpeg, progressive ? 0xc2 : 0xc0, "\x08\x00\x11\x00\x13\x01\x01\x11\x00"_bytes);
+    append_table(jpeg, 0x00, "\x00\x02"_bytes, "\x06\x07"_bytes);
+    // Both scans reconstruct the same nine DC coefficients and have zero transmitted AC.
+    if (progressive) {
+        append_segment(jpeg, 0xda, "\x01\x01\x00\x00\x00\x00"_bytes);
+        jpeg.extend_from_slice("\x4f\xb3\x1b\x48\x33\x26\xf8\xb0\xc8\x67"_bytes);
+    } else {
+        append_table(jpeg, 0x10, "\x01"_bytes, "\x00"_bytes);
+        append_segment(jpeg, 0xda, "\x01\x01\x00\x00\x3f\x00"_bytes);
+        jpeg.extend_from_slice("\x4f\x99\x86\xd1\x06\x32\x37\xc2\xc1\x90\x63"_bytes);
+    }
+    append_end(jpeg);
+    return jpeg;
+}
+
+void expect_sample_near(u8 actual, u8 expected) {
+    auto difference = int(actual.to_primitive()) - int(expected.to_primitive());
+    EXPECT_GE(difference, -3);
+    EXPECT_LE(difference, 3);
+}
 } // namespace
 
 TEST(Jpeg, GrayscaleBaselineAndProgressive) {
@@ -444,4 +483,101 @@ TEST(Jpeg, CmykAndYcckExposeFourChannelSamplesAndAdobeConvention) {
     auto unsupported       = lijpeg::Decoder::open(invalid_transform.as_slice());
     ASSERT_TRUE(unsupported.is_err());
     EXPECT_TRUE(unsupported.unwrap_err().is_Unsupported());
+}
+
+TEST(Jpeg, IntegerChromaUpsamplingReplicatesAcrossBothAxes) {
+    struct Sampling {
+        unsigned  horizontal;
+        unsigned  vertical;
+        slice<u8> entropy;
+        slice<u8> expected;
+    };
+    struct Point {
+        unsigned x, y;
+    };
+    constexpr Point points[] = { { 0, 0 }, { 3, 1 }, { 4, 2 }, { 12, 0 }, { 12, 4 } };
+    // RGB samples from libjpeg-turbo 3.1.4.1 with default upsampling.
+    constexpr Sampling samples[] = {
+        { 3,
+          1,
+          "\x00\x1c\x13\xc1"_bytes,
+          "\x80\x80\x80\x80\x80\x80\x80\x79\xa2\x80\x9c\x00\x80\x80\x80"_bytes },
+        { 4,
+          1,
+          "\x00\x03\x82\x78\x3f"_bytes,
+          "\x80\x80\x80\x80\x7d\x92\x80\x79\xa2\x80\x92\x22\x80\x77\xae"_bytes },
+        { 4,
+          2,
+          "\x00\x00\x00\x38\x27\x83"_bytes,
+          "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x92\x22\x80\x88\x55"_bytes },
+    };
+    for (const auto& sample : samples) {
+        auto jpeg    = subsampled_frame(sample.horizontal, sample.vertical, sample.entropy);
+        auto decoded = lijpeg::decode(jpeg.as_slice());
+        ASSERT_TRUE(decoded.is_ok());
+        auto image = decoded.unwrap();
+        EXPECT_EQ(image.pixels.width(), u32(13));
+        EXPECT_EQ(image.pixels.height(), u32(5));
+        ASSERT_TRUE(image.pixels.format() == licolor::PixelFormat::Rgb8);
+        auto pixels = image.pixels.bytes();
+        ASSERT_EQ(pixels.len(), usize(13 * 5 * 3));
+        unsigned index = 0;
+        for (auto point : points) {
+            auto base = (point.y * 13 + point.x) * 3;
+            for (unsigned channel = 0; channel < 3; ++channel)
+                expect_sample_near(pixels[usize(base + channel)], sample.expected[usize(index++)]);
+        }
+        for (unsigned y = 0; y < 5; ++y) {
+            for (unsigned x = 0; x < 13; ++x) {
+                auto base   = (y * 13 + x) * 3;
+                auto source = ((y - y % sample.vertical) * 13 + x - x % sample.horizontal) * 3;
+                for (unsigned channel = 0; channel < 3; ++channel)
+                    ASSERT_EQ(pixels[usize(base + channel)], pixels[usize(source + channel)]);
+            }
+        }
+    }
+}
+
+TEST(Jpeg, DcOnlyProgressiveSmoothsNeighborsAndCroppedEdges) {
+    struct Sample {
+        unsigned x, y;
+        unsigned sequential, progressive;
+    };
+    // Libjpeg-turbo 3.1.4.1 output at corners, block transitions and cropped edges.
+    constexpr Sample samples[] = {
+        { 0, 0, 0x20, 0x09 },   { 18, 0, 0xc6, 0xbe },  { 0, 16, 0xb2, 0x8d },
+        { 18, 16, 0x59, 0x91 }, { 7, 7, 0x20, 0x3d },   { 8, 7, 0x6c, 0x44 },
+        { 7, 8, 0x4a, 0x3e },   { 8, 8, 0x7c, 0x4c },   { 10, 10, 0x7c, 0x68 },
+        { 15, 15, 0x7c, 0x99 }, { 16, 15, 0xdb, 0x9a }, { 15, 16, 0x8c, 0x8b },
+        { 16, 16, 0x59, 0x90 },
+    };
+    auto sequential      = gray_dc_frame(false);
+    auto baseline_result = lijpeg::decode(sequential.as_slice());
+    ASSERT_TRUE(baseline_result.is_ok());
+    auto baseline = baseline_result.unwrap();
+    EXPECT_TRUE(baseline.header.mode == lijpeg::Mode::Baseline);
+
+    auto progressive = gray_dc_frame(true);
+    auto dc_result   = lijpeg::decode(progressive.as_slice());
+    ASSERT_TRUE(dc_result.is_ok());
+    auto dc_only = dc_result.unwrap();
+    EXPECT_TRUE(dc_only.header.mode == lijpeg::Mode::Progressive);
+    EXPECT_EQ(dc_only.pixels.width(), u32(19));
+    EXPECT_EQ(dc_only.pixels.height(), u32(17));
+    ASSERT_TRUE(dc_only.pixels.format() == licolor::PixelFormat::Gray8);
+    auto before = baseline.pixels.bytes();
+    auto after  = dc_only.pixels.bytes();
+    ASSERT_EQ(before.len(), usize(19 * 17));
+    ASSERT_EQ(after.len(), before.len());
+    for (auto sample : samples) {
+        auto index = usize(sample.y * 19 + sample.x);
+        expect_sample_near(before[index], u8(sample.sequential));
+        expect_sample_near(after[index], u8(sample.progressive));
+    }
+
+    auto no_eoi     = slice<u8>::from_raw_parts(progressive.as_slice().as_raw_ptr(),
+                                                progressive.len() - usize(2));
+    auto incomplete = lijpeg::decode(no_eoi);
+    ASSERT_TRUE(incomplete.is_err());
+    EXPECT_TRUE(incomplete.unwrap_err().is_UnexpectedEof());
 }

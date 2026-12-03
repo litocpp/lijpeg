@@ -1,5 +1,6 @@
 module lijpeg;
 import :render;
+import :smoothing;
 import :state;
 import :types;
 import liffto;
@@ -20,9 +21,20 @@ auto to_sample(double coefficient_result) noexcept -> byte {
     return static_cast<byte>(sample);
 }
 
-void reconstruct(const Component& component, byte* destination) noexcept {
+auto is_dc_only_progressive(const Frame& frame) noexcept -> bool {
+    if (frame.header.mode != Mode::Progressive) return false;
+    for (unsigned c = 0; c < frame.count; ++c) {
+        const auto& progression = frame.components[c].progression;
+        for (usize k(1); k < usize(64); ++k)
+            if (progression[k] >= 0) return false;
+    }
+    return true;
+}
+
+void reconstruct(const Component& component, byte* destination, bool smooth) noexcept {
     array<f64, 64> coefficients;
     array<f64, 64> samples;
+    Block          smoothed;
     const auto     width  = component.sample_width.to_primitive();
     const auto     height = component.sample_height.to_primitive();
     const auto     blocks = component.blocks.as_slice();
@@ -30,10 +42,14 @@ void reconstruct(const Component& component, byte* destination) noexcept {
         const auto top  = block_y.to_primitive() * 8;
         const auto rows = height - top < 8 ? height - top : 8;
         for (usize block_x {}; block_x < component.blocks_wide; ++block_x) {
-            const auto& block = blocks[block_y * component.block_stride + block_x];
+            const auto* block = &blocks[block_y * component.block_stride + block_x];
+            if (smooth) {
+                smoothed = smooth_dc_block(component, block_x, block_y);
+                block    = &smoothed;
+            }
             for (usize k {}; k < usize(64); ++k) {
-                coefficients[k] =
-                    f64(static_cast<double>(block[k]) * component.quantization[k].to_primitive());
+                coefficients[k] = f64(static_cast<double>((*block)[k]) *
+                                      component.quantization[k].to_primitive());
             }
             liffto::inverse_dct_8x8(coefficients, samples);
 
@@ -78,10 +94,14 @@ auto sample_at(const byte*      plane,
     if (component.h == frame.max_h && component.v == frame.max_v)
         return u8(static_cast<rstd::uint8_t>(plane[y * width + x]));
 
-    // Libjpeg replicates samples on the 2x horizontal path for very narrow planes.
-    if (component.h * 2 == frame.max_h && width <= 2 &&
-        (component.v == frame.max_v || component.v * 2 == frame.max_v)) {
-        const auto nearest = (y * component.v / frame.max_v) * width + x / 2;
+    // Turbo uses its generic replication path for 3x/4x horizontal expansion.
+    const auto wide_ratio   = (component.h * 3 == frame.max_h || component.h * 4 == frame.max_h) &&
+                              frame.max_v % component.v == 0;
+    const auto narrow_plane = component.h * 2 == frame.max_h && width <= 2 &&
+                              (component.v == frame.max_v || component.v * 2 == frame.max_v);
+    if (wide_ratio || narrow_plane) {
+        const auto nearest =
+            (y * component.v / frame.max_v) * width + x * component.h / frame.max_h;
         return u8(static_cast<rstd::uint8_t>(plane[nearest]));
     }
 
@@ -120,10 +140,11 @@ auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBu
     auto allocated =
         licolor::PixelBuffer::make(frame.header.width, frame.header.height, format, max_output);
     if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
-    auto  pixels      = allocated.unwrap();
-    auto* destination = pixels.bytes_mut().as_raw_ptr();
+    auto       pixels      = allocated.unwrap();
+    auto*      destination = pixels.bytes_mut().as_raw_ptr();
+    const auto smooth      = is_dc_only_progressive(frame);
     if (gray) {
-        reconstruct(frame.components[0], destination);
+        reconstruct(frame.components[0], destination, smooth);
         return Ok(rstd::move(pixels));
     }
 
@@ -137,7 +158,7 @@ auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBu
         if (planes[c].try_reserve_exact(sample_count).is_err()) return Err(Error::Allocation());
         planes[c].resize(sample_count, u8());
         auto* plane = planes[c].as_mut_slice().as_raw_ptr();
-        reconstruct(component, plane);
+        reconstruct(component, plane, smooth);
         data[c] = plane;
     }
 
