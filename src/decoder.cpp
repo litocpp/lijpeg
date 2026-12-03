@@ -1,0 +1,388 @@
+module lijpeg;
+import :decoder;
+import :entropy;
+import :entropy_tables;
+import :render;
+import :state;
+
+using namespace rstd::prelude;
+using namespace rstd::literals;
+using rstd::size_t;
+
+namespace lijpeg
+{
+namespace
+{
+enum Marker : unsigned
+{
+    Tem            = 0x01,
+    SofBaseline    = 0xc0,
+    SofProgressive = 0xc2,
+    Dht            = 0xc4,
+    Dac            = 0xcc,
+    Rst0           = 0xd0,
+    Rst7           = 0xd7,
+    Soi            = 0xd8,
+    Eoi            = 0xd9,
+    Sos            = 0xda,
+    Dqt            = 0xdb,
+    Dnl            = 0xdc,
+    Dri            = 0xdd,
+    Dhp            = 0xde,
+    Exp            = 0xdf,
+    App0           = 0xe0,
+    App14          = 0xee,
+    App15          = 0xef,
+    Com            = 0xfe
+};
+
+struct Segment {
+    unsigned  marker;
+    slice<u8> payload;
+    usize     offset;
+};
+
+auto value(slice<u8> bytes, usize index) noexcept -> unsigned {
+    return bytes[index].to_primitive();
+}
+
+auto be16(slice<u8> bytes, usize index) noexcept -> unsigned {
+    return (value(bytes, index) << 8) | value(bytes, index + usize(1));
+}
+
+auto subspan(slice<u8> bytes, usize start, usize count) noexcept -> slice<u8> {
+    return slice<u8>::from_raw_parts(bytes.as_raw_ptr() + start.to_primitive(), count);
+}
+
+auto standalone(unsigned marker) noexcept -> bool {
+    return marker == Tem || (marker >= Rst0 && marker <= Eoi);
+}
+
+auto next_segment(slice<u8> bytes, usize& position) -> JpegResult<Segment> {
+    auto start = position;
+    if (position == bytes.len()) return Err(Error::UnexpectedEof().at(start));
+    if (value(bytes, position) != 0xff) return Err(Error::InvalidData().at(start));
+    do {
+        ++position;
+        if (position == bytes.len()) return Err(Error::UnexpectedEof().at(start));
+    } while (value(bytes, position) == 0xff);
+
+    auto marker = value(bytes, position++);
+    if (marker == 0) return Err(Error::InvalidData().at(start));
+    if (standalone(marker)) return Ok(Segment { marker, {}, start });
+    auto remaining = bytes.len() - position;
+    if (remaining < usize(2)) return Err(Error::UnexpectedEof().at(start));
+    auto length = usize(be16(bytes, position));
+    if (length < usize(2)) return Err(Error::InvalidData().at(start));
+    if (length > remaining) return Err(Error::UnexpectedEof().at(start));
+    auto payload = subspan(bytes, position + usize(2), length - usize(2));
+    position += length;
+    return Ok(Segment { marker, payload, start });
+}
+
+auto starts_with(slice<u8> bytes, slice<u8> prefix) noexcept -> bool {
+    return bytes.len() >= prefix.len() && subspan(bytes, usize(), prefix.len()) == prefix;
+}
+
+constexpr auto ceil_div(size_t n, size_t d) noexcept -> size_t {
+    return (n + d - 1) / d;
+}
+
+auto parse_frame(Frame& frame, Segment segment) -> JpegResult<empty> {
+    auto bytes = segment.payload;
+    if (frame.count != 0 || bytes.len() < usize(6))
+        return Err(Error::InvalidData().at(segment.offset));
+    auto count = value(bytes, usize(5));
+    if (bytes.len() != usize(6 + 3 * count) || count == 0)
+        return Err(Error::InvalidData().at(segment.offset));
+    auto width  = be16(bytes, usize(3));
+    auto height = be16(bytes, usize(1));
+    if (width == 0) return Err(Error::InvalidData().at(segment.offset));
+    if (height == 0 || value(bytes, usize(0)) != 8 || (count != 1 && count != 3))
+        return Err(Error::Unsupported().at(segment.offset));
+
+    frame.count         = count;
+    frame.header.width  = u32(width);
+    frame.header.height = u32(height);
+    frame.header.mode   = segment.marker == SofProgressive ? Mode::Progressive : Mode::Baseline;
+    for (unsigned index = 0; index < count; ++index) {
+        auto  start           = usize(6 + 3 * index);
+        auto& component       = frame.components[index];
+        auto  sampling        = value(bytes, start + usize(1));
+        component.id          = value(bytes, start);
+        component.h           = sampling >> 4;
+        component.v           = sampling & 15;
+        component.quant_table = value(bytes, start + usize(2));
+        if (component.h == 0 || component.h > 4 || component.v == 0 || component.v > 4 ||
+            component.quant_table >= 4)
+            return Err(Error::InvalidData().at(segment.offset));
+        for (unsigned earlier = 0; earlier < index; ++earlier)
+            if (frame.components[earlier].id == component.id)
+                return Err(Error::InvalidData().at(segment.offset));
+        if (component.h > frame.max_h) frame.max_h = component.h;
+        if (component.v > frame.max_v) frame.max_v = component.v;
+    }
+
+    frame.mcu_cols = usize(ceil_div(width, 8 * frame.max_h));
+    frame.mcu_rows = usize(ceil_div(height, 8 * frame.max_v));
+    for (unsigned index = 0; index < count; ++index) {
+        auto& component         = frame.components[index];
+        component.sample_width  = usize(ceil_div(width * component.h, frame.max_h));
+        component.sample_height = usize(ceil_div(height * component.v, frame.max_v));
+        component.blocks_wide   = usize(ceil_div(component.sample_width.to_primitive(), 8));
+        component.blocks_high   = usize(ceil_div(component.sample_height.to_primitive(), 8));
+        component.block_stride  = frame.mcu_cols * usize(component.h);
+        component.padded_rows   = frame.mcu_rows * usize(component.v);
+    }
+    return Ok(empty {});
+}
+
+auto parse_quantization(State& state, Segment segment) -> JpegResult<empty> {
+    auto data = segment.payload;
+    if (data.is_empty()) return Err(Error::InvalidData().at(segment.offset));
+    for (usize offset {}; offset < data.len();) {
+        auto info      = value(data, offset++);
+        auto precision = info >> 4;
+        auto index     = info & 15;
+        if (precision > 1 || index >= 4) return Err(Error::InvalidData().at(segment.offset));
+        auto width = usize(precision + 1);
+        if (data.len() - offset < usize(64) * width)
+            return Err(Error::InvalidData().at(segment.offset));
+        for (unsigned i = 0; i < 64; ++i) {
+            auto sample = precision == 0 ? value(data, offset) : be16(data, offset);
+            if (sample == 0) return Err(Error::InvalidData().at(segment.offset));
+            state.quantization_tables[index][usize(zigzag[i])] = u16(sample);
+            offset += width;
+        }
+        state.quantization_defined[index] = true;
+        state.quantization_wide[index]    = precision != 0;
+    }
+    return Ok(empty {});
+}
+
+auto parse_huffman(State& state, Segment segment) -> JpegResult<empty> {
+    auto data = segment.payload;
+    if (data.is_empty()) return Err(Error::InvalidData().at(segment.offset));
+    for (usize offset {}; offset < data.len();) {
+        if (data.len() - offset < usize(17)) return Err(Error::InvalidData().at(segment.offset));
+        auto info     = value(data, offset++);
+        auto category = info >> 4;
+        auto index    = info & 15;
+        if (category > 1 || index >= 4) return Err(Error::InvalidData().at(segment.offset));
+        auto     lengths      = subspan(data, offset, usize(16));
+        unsigned symbol_count = 0;
+        for (auto count : lengths) symbol_count += count.to_primitive();
+        offset += usize(16);
+        if (symbol_count == 0 || symbol_count > 256 || data.len() - offset < usize(symbol_count))
+            return Err(Error::InvalidData().at(segment.offset));
+        auto table = make_huffman(lengths, subspan(data, offset, usize(symbol_count)));
+        if (table.is_err()) return Err(rstd::move(table.unwrap_err()).at(segment.offset));
+        state.tables[category][index]          = table.unwrap();
+        state.huffman_defined[category][index] = true;
+        offset += usize(symbol_count);
+    }
+    return Ok(empty {});
+}
+
+auto component_index(const Frame& frame, unsigned id) noexcept -> unsigned {
+    for (unsigned i = 0; i < frame.count; ++i)
+        if (frame.components[i].id == id) return i;
+    return frame.count;
+}
+
+auto parse_scan(State& state, Segment segment) -> JpegResult<empty> {
+    const auto& frame = state.frame;
+    auto        bytes = segment.payload;
+    if (frame.count == 0 || bytes.is_empty()) return Err(Error::InvalidData().at(segment.offset));
+    auto count = value(bytes, usize());
+    if (count == 0 || count > frame.count || bytes.len() != usize(4 + 2 * count))
+        return Err(Error::InvalidData().at(segment.offset));
+
+    Scan scan;
+    scan.count              = count;
+    unsigned component_mask = 0;
+    unsigned blocks_per_mcu = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        auto start  = usize(1 + 2 * i);
+        auto index  = component_index(frame, value(bytes, start));
+        auto tables = value(bytes, start + usize(1));
+        auto dc     = tables >> 4;
+        auto ac     = tables & 15;
+        if (index == frame.count || (component_mask & (1u << index)) != 0 || dc >= 4 || ac >= 4)
+            return Err(Error::InvalidData().at(segment.offset));
+        auto& component = frame.components[index];
+        blocks_per_mcu += component.h * component.v;
+        component_mask |= 1u << index;
+        scan.components[i] = { index, dc, ac };
+    }
+    if (count > 1 && blocks_per_mcu > 10) return Err(Error::InvalidData().at(segment.offset));
+    auto start         = usize(1 + 2 * count);
+    scan.ss            = value(bytes, start);
+    scan.se            = value(bytes, start + usize(1));
+    auto approximation = value(bytes, start + usize(2));
+    scan.ah            = approximation >> 4;
+    scan.al            = approximation & 15;
+    state.scan         = scan;
+    return Ok(empty {});
+}
+
+void parse_application(State& state, Segment segment) {
+    if (state.saw_scan) return;
+    if (segment.marker == App0 && starts_with(segment.payload, "JFIF\0"_bytes)) state.jfif = true;
+    if (segment.marker == App14 && segment.payload.len() >= usize(12) &&
+        starts_with(segment.payload, "Adobe"_bytes))
+        state.adobe_transform = Some(u8(value(segment.payload, usize(11))));
+}
+
+auto identify_color(State& state, usize offset) -> JpegResult<empty> {
+    auto& frame = state.frame;
+    if (frame.count == 1) {
+        frame.header.color = ColorModel::Grayscale;
+    } else if (state.jfif) {
+        frame.header.color = ColorModel::YCbCr;
+    } else if (state.adobe_transform.is_some()) {
+        auto transform = *state.adobe_transform;
+        if (transform > u8(1)) return Err(Error::Unsupported().at(offset));
+        frame.header.color = transform == u8(0) ? ColorModel::Rgb : ColorModel::YCbCr;
+    } else {
+        bool rgb           = frame.components[0].id == 'R' && frame.components[1].id == 'G' &&
+                             frame.components[2].id == 'B';
+        frame.header.color = rgb ? ColorModel::Rgb : ColorModel::YCbCr;
+    }
+    return Ok(empty {});
+}
+
+auto read_until_scan(State& state, slice<u8> input) -> JpegResult<bool> {
+    for (;;) {
+        auto read = next_segment(input, state.position);
+        if (read.is_err()) return Err(read.unwrap_err());
+        auto              segment = read.unwrap();
+        JpegResult<empty> parsed  = Ok(empty {});
+        switch (segment.marker) {
+        case SofBaseline:
+        case SofProgressive: parsed = parse_frame(state.frame, segment); break;
+        case Dqt: parsed = parse_quantization(state, segment); break;
+        case Dht: parsed = parse_huffman(state, segment); break;
+        case Dri:
+            if (segment.payload.len() != usize(2))
+                return Err(Error::InvalidData().at(segment.offset));
+            state.restart_interval = be16(segment.payload, usize());
+            break;
+        case Eoi:
+            if (! state.saw_scan) return Err(Error::InvalidData().at(segment.offset));
+            return Ok(false);
+        case Sos: {
+            auto scan = parse_scan(state, segment);
+            if (scan.is_err()) return Err(scan.unwrap_err());
+            if (! state.saw_scan) {
+                auto color = identify_color(state, segment.offset);
+                if (color.is_err()) return Err(color.unwrap_err());
+            }
+            state.saw_scan = true;
+            return Ok(true);
+        }
+        case Tem:
+        case Com: break;
+        default:
+            if (segment.marker >= App0 && segment.marker <= App15) {
+                parse_application(state, segment);
+                break;
+            }
+            if ((segment.marker >= SofBaseline && segment.marker <= 0xcf) ||
+                segment.marker == Dnl || segment.marker == Dhp || segment.marker == Exp)
+                return Err(Error::Unsupported().at(segment.offset));
+            return Err(Error::InvalidData().at(segment.offset));
+        }
+        if (parsed.is_err()) return Err(parsed.unwrap_err());
+    }
+}
+
+auto allocate_coefficients(Frame& frame, usize maximum) -> JpegResult<empty> {
+    for (unsigned i = 0; i < frame.count; ++i) {
+        const auto& component = frame.components[i];
+        auto        count     = component.block_stride * component.padded_rows;
+        if (count > maximum / usize(sizeof(Block))) return Err(Error::LimitExceeded());
+        maximum -= count * usize(sizeof(Block));
+    }
+    for (unsigned i = 0; i < frame.count; ++i) {
+        auto& component = frame.components[i];
+        auto  count     = component.block_stride * component.padded_rows;
+        if (component.blocks.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
+        component.blocks.resize(count, Block {});
+        for (usize k {}; k < usize(64); ++k) component.progression[k] = -1;
+    }
+    return Ok(empty {});
+}
+
+auto latch_quantization(State& state) -> JpegResult<empty> {
+    for (unsigned i = 0; i < state.scan.count; ++i) {
+        auto& component = state.frame.components[state.scan.components[i].index];
+        if (component.quant_set) continue;
+        auto index = component.quant_table;
+        if (! state.quantization_defined[index] ||
+            (state.frame.header.mode == Mode::Baseline && state.quantization_wide[index]))
+            return Err(Error::InvalidData().at(state.position));
+        component.quantization = state.quantization_tables[index];
+        component.quant_set    = true;
+    }
+    return Ok(empty {});
+}
+} // namespace
+
+Decoder::Decoder(Decoder&& other) noexcept
+    : input_(other.input_),
+      limits_(other.limits_),
+      state_(rstd::move(other.state_)),
+      consumed_(rstd::exchange(other.consumed_, true)) {
+}
+
+auto Decoder::operator=(Decoder&& other) noexcept -> Decoder& {
+    if (this != &other) {
+        input_    = other.input_;
+        limits_   = other.limits_;
+        state_    = rstd::move(other.state_);
+        consumed_ = rstd::exchange(other.consumed_, true);
+    }
+    return *this;
+}
+
+auto Decoder::open(slice<u8> input, DecodeLimits limits) -> JpegResult<Decoder> {
+    if (input.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
+    if (input.len() < usize(2)) return Err(Error::UnexpectedEof());
+    if (be16(input, usize()) != 0xffd8) return Err(Error::InvalidData());
+    Decoder decoder(input, limits);
+    decoder.state_.position = usize(2);
+    auto headers            = read_until_scan(decoder.state_, input);
+    if (headers.is_err()) return Err(headers.unwrap_err());
+    return Ok(rstd::move(decoder));
+}
+
+auto Decoder::decode() && -> JpegResult<Image> {
+    if (consumed_) return Err(Error::InvalidState());
+    consumed_       = true;
+    auto& frame     = state_.frame;
+    auto  allocated = allocate_coefficients(frame, limits_.max_coefficient_bytes);
+    if (allocated.is_err()) return Err(allocated.unwrap_err());
+    for (;;) {
+        auto quantization = latch_quantization(state_);
+        if (quantization.is_err()) return Err(quantization.unwrap_err());
+        auto scan = decode_scan(state_, input_);
+        if (scan.is_err()) return Err(scan.unwrap_err());
+        auto next = read_until_scan(state_, input_);
+        if (next.is_err()) return Err(next.unwrap_err());
+        if (! next.unwrap()) break;
+    }
+    for (unsigned i = 0; i < frame.count; ++i)
+        if (frame.components[i].progression[usize()] < 0)
+            return Err(Error::InvalidData().at(state_.position));
+    auto pixels = render(frame, limits_.max_output_bytes);
+    if (pixels.is_err()) return Err(pixels.unwrap_err());
+    return Ok(Image { frame.header, pixels.unwrap() });
+}
+
+auto decode(slice<u8> input, DecodeLimits limits) -> JpegResult<Image> {
+    auto opened = Decoder::open(input, limits);
+    if (opened.is_err()) return Err(opened.unwrap_err());
+    return rstd::move(opened.unwrap()).decode();
+}
+} // namespace lijpeg
