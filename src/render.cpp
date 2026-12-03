@@ -116,7 +116,11 @@ auto sample_at(const byte*      plane,
     const auto value = blend_row(vertical.lower) * (vertical.denominator - vertical.upper_weight) +
                        blend_row(vertical.upper) * vertical.upper_weight;
     const auto denominator = horizontal.denominator * vertical.denominator;
-    return u8(static_cast<rstd::uint8_t>((value + denominator / 2) / denominator));
+    // Turbo's vertical-only 2x filter rounds ties down on even output rows.
+    const auto round_half_down =
+        component.h == frame.max_h && component.v * 2 == frame.max_v && y % 2 == 0;
+    const auto bias = round_half_down ? (denominator - 1) / 2 : denominator / 2;
+    return u8(static_cast<rstd::uint8_t>((value + bias) / denominator));
 }
 
 auto map_pixel_error(licolor::PixelError error) -> Error {

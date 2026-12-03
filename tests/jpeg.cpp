@@ -538,6 +538,39 @@ TEST(Jpeg, IntegerChromaUpsamplingReplicatesAcrossBothAxes) {
     }
 }
 
+TEST(Jpeg, VerticalTwofoldChromaRoundsTiesByOutputRow) {
+    for (auto height : { 17u, 18u }) {
+        auto jpeg = copy_bytes("\xff\xd8"_bytes);
+        append_quantizer(jpeg, 8);
+        auto frame =
+            copy_bytes("\x08\x00\x12\x00\x01\x03\x01\x12\x00\x02\x11\x00\x03\x11\x00"_bytes);
+        frame[usize(2)] = u8(height);
+        append_segment(jpeg, 0xc0, frame.as_slice());
+        append_table(jpeg, 0x00, "\x00\x02"_bytes, "\x00\x02"_bytes);
+        append_table(jpeg, 0x10, "\x01"_bytes, "\x00"_bytes);
+        append_segment(jpeg, 0xda, "\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00"_bytes);
+        // The Cb samples above and below the block boundary are 128 and 130.
+        jpeg.extend_from_slice("\x00\x00\x18\x3f"_bytes);
+        append_end(jpeg);
+
+        auto decoded = lijpeg::decode(jpeg.as_slice());
+        ASSERT_TRUE(decoded.is_ok());
+        auto image = decoded.unwrap();
+        EXPECT_EQ(image.pixels.width(), u32(1));
+        EXPECT_EQ(image.pixels.height(), u32(height));
+        ASSERT_TRUE(image.pixels.format() == licolor::PixelFormat::Rgb8);
+        const auto pixels = image.pixels.bytes();
+        ASSERT_EQ(pixels.len(), usize(3 * height));
+        for (unsigned y = 0; y < height; ++y) {
+            auto expected = "\x80\x80\x80"_bytes;
+            if (y >= 15) expected = "\x80\x80\x82"_bytes;
+            if (y == 17) expected = "\x80\x7f\x84"_bytes;
+            auto actual = slice<u8>::from_raw_parts(pixels.as_raw_ptr() + 3 * y, usize(3));
+            EXPECT_EQ(actual, expected);
+        }
+    }
+}
+
 TEST(Jpeg, DcOnlyProgressiveSmoothsNeighborsAndCroppedEdges) {
     struct Sample {
         unsigned x, y;
