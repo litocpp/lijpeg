@@ -111,12 +111,14 @@ auto map_pixel_error(licolor::PixelError error) -> Error {
 } // namespace
 
 auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBuffer> {
-    const auto gray = frame.header.color == ColorModel::Grayscale;
-    auto       allocated =
-        licolor::PixelBuffer::make(frame.header.width,
-                                   frame.header.height,
-                                   gray ? licolor::PixelFormat::Gray8 : licolor::PixelFormat::Rgb8,
-                                   max_output);
+    const auto color  = frame.header.color;
+    const auto gray   = color == ColorModel::Grayscale;
+    const auto ycck   = color == ColorModel::Ycck;
+    auto       format = licolor::PixelFormat::Rgb8;
+    if (gray) format = licolor::PixelFormat::Gray8;
+    if (color == ColorModel::Cmyk || ycck) format = licolor::PixelFormat::Cmyk8;
+    auto allocated =
+        licolor::PixelBuffer::make(frame.header.width, frame.header.height, format, max_output);
     if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
     auto  pixels      = allocated.unwrap();
     auto* destination = pixels.bytes_mut().as_raw_ptr();
@@ -125,9 +127,9 @@ auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBu
         return Ok(rstd::move(pixels));
     }
 
-    Vec<u8>     planes[3];
-    const byte* data[3];
-    for (unsigned c = 0; c < 3; ++c) {
+    Vec<u8>     planes[max_components];
+    const byte* data[max_components];
+    for (unsigned c = 0; c < frame.count; ++c) {
         const auto& component = frame.components[c];
         auto        size      = component.sample_width.checked_mul(component.sample_height);
         if (size.is_none()) return Err(Error::LimitExceeded());
@@ -139,17 +141,21 @@ auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBu
         data[c] = plane;
     }
 
+    const auto convert_ycc = color == ColorModel::YCbCr || ycck;
     for (size_t y = 0; y < frame.header.height.to_primitive(); ++y) {
         for (size_t x = 0; x < frame.header.width.to_primitive(); ++x) {
-            const auto first  = sample_at(data[0], frame.components[0], frame, x, y);
-            const auto second = sample_at(data[1], frame.components[1], frame, x, y);
-            const auto third  = sample_at(data[2], frame.components[2], frame, x, y);
-            const auto rgb    = frame.header.color == ColorModel::YCbCr
-                                    ? licolor::ycbcr601_full_range_to_rgb8(first, second, third)
-                                    : licolor::Rgb8 { first, second, third };
-            *destination++    = static_cast<byte>(rgb.red.to_primitive());
-            *destination++    = static_cast<byte>(rgb.green.to_primitive());
-            *destination++    = static_cast<byte>(rgb.blue.to_primitive());
+            u8 samples[max_components];
+            for (unsigned c = 0; c < frame.count; ++c)
+                samples[c] = sample_at(data[c], frame.components[c], frame, x, y);
+            if (convert_ycc) {
+                auto rgb = licolor::ycbcr601_full_range_to_rgb8(samples[0], samples[1], samples[2]);
+                if (ycck) rgb = { u8(255) - rgb.red, u8(255) - rgb.green, u8(255) - rgb.blue };
+                samples[0] = rgb.red;
+                samples[1] = rgb.green;
+                samples[2] = rgb.blue;
+            }
+            for (unsigned c = 0; c < frame.count; ++c)
+                *destination++ = static_cast<byte>(samples[c].to_primitive());
         }
     }
     return Ok(rstd::move(pixels));

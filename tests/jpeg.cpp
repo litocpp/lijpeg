@@ -64,6 +64,92 @@ auto header_marker(slice<u8> data, u8 marker) -> Option<usize> {
     }
     return None();
 }
+
+void append_segment(Vec<u8>& jpeg, unsigned marker, slice<u8> payload) {
+    auto length = u16(payload.len().to_primitive() + 2).to_be_bytes();
+    jpeg.push(u8(0xff));
+    jpeg.push(u8(marker));
+    jpeg.extend_from_slice(length.as_slice());
+    jpeg.extend_from_slice(payload);
+}
+
+void append_quantizer(Vec<u8>& jpeg, unsigned value, bool wide = false) {
+    Vec<u8> payload;
+    payload.push(u8(wide ? 0x10 : 0));
+    for (int coefficient = 0; coefficient < 64; ++coefficient) {
+        if (wide) payload.push(u8(value >> 8));
+        payload.push(u8(value & 0xff));
+    }
+    append_segment(jpeg, 0xdb, payload.as_slice());
+}
+
+void append_table(Vec<u8>& jpeg, unsigned selector, slice<u8> counts, slice<u8> symbols) {
+    Vec<u8> payload;
+    payload.push(u8(selector));
+    payload.extend_from_slice(counts);
+    payload.resize(usize(17), u8(0));
+    payload.extend_from_slice(symbols);
+    append_segment(jpeg, 0xc4, payload.as_slice());
+}
+
+auto gray_frame(unsigned marker    = 0xc0,
+                unsigned precision = 8,
+                unsigned quantizer = 8,
+                bool     wide      = false) -> Vec<u8> {
+    auto jpeg = copy_bytes("\xff\xd8"_bytes);
+    append_quantizer(jpeg, quantizer, wide);
+    auto frame =
+        array<u8, 9> { u8(precision), u8(0), u8(1), u8(0), u8(1), u8(1), u8(1), u8(0x11), u8(0) };
+    append_segment(jpeg, marker, frame.as_slice());
+    return jpeg;
+}
+
+void append_gray_scan(Vec<u8>& jpeg,
+                      unsigned entropy,
+                      unsigned selector          = 0,
+                      unsigned first_coefficient = 0,
+                      unsigned last_coefficient  = 63) {
+    auto scan =
+        array<u8, 6> { u8(1), u8(1), u8(selector), u8(first_coefficient), u8(last_coefficient),
+                       u8(0) };
+    append_segment(jpeg, 0xda, scan.as_slice());
+    jpeg.push(u8(entropy));
+}
+
+void append_end(Vec<u8>& jpeg) {
+    jpeg.extend_from_slice("\xff\xd9"_bytes);
+}
+
+auto four_component_frame(Option<u8> adobe_transform, bool progressive) -> Vec<u8> {
+    auto jpeg = copy_bytes("\xff\xd8"_bytes);
+    if (adobe_transform.is_some()) {
+        auto adobe = copy_bytes("Adobe\x00\x64\x00\x00\x00\x00"_bytes);
+        adobe.push(adobe_transform.unwrap());
+        append_segment(jpeg, 0xee, adobe.as_slice());
+    }
+    append_quantizer(jpeg, 8);
+    append_segment(
+        jpeg,
+        progressive ? 0xc2 : 0xc0,
+        "\x08\x00\x02\x00\x03\x04\x01\x11\x00\x02\x11\x00\x03\x11\x00\x04\x11\x00"_bytes);
+    append_table(jpeg, 0x00, "\x00\x03"_bytes, "\x05\x06\x07"_bytes);
+    append_table(jpeg, 0x10, "\x01"_bytes, "\x00"_bytes);
+    // Constant blocks reconstruct to component samples 149, 91, 207, 53.
+    if (progressive) {
+        append_segment(jpeg, 0xda, "\x04\x01\x00\x02\x00\x03\x00\x04\x00\x00\x00\x00"_bytes);
+        jpeg.extend_from_slice("\x2a\xb5\x4f\x9a\x7f"_bytes);
+        for (unsigned component = 1; component <= 4; ++component) {
+            auto scan = array<u8, 6> { u8(1), u8(component), u8(0), u8(1), u8(63), u8(0) };
+            append_segment(jpeg, 0xda, scan.as_slice());
+            jpeg.push(u8(0x7f));
+        }
+    } else {
+        append_segment(jpeg, 0xda, "\x04\x01\x00\x02\x00\x03\x00\x04\x00\x00\x3f\x00"_bytes);
+        jpeg.extend_from_slice("\x2a\x5a\x53\xd3\x47"_bytes);
+    }
+    append_end(jpeg);
+    return jpeg;
+}
 } // namespace
 
 TEST(Jpeg, GrayscaleBaselineAndProgressive) {
@@ -178,4 +264,184 @@ TEST(Jpeg, UnsupportedFrameAndDecodeLimits) {
         ASSERT_TRUE(result.is_err());
         EXPECT_TRUE(result.unwrap_err().is_LimitExceeded());
     }
+}
+
+TEST(Jpeg, ExtendedSequentialAcceptsWideQuantizersInEightBitFrames) {
+    auto standard = gray_frame(0xc0, 8, 160);
+    append_table(standard, 0x00, "\x01"_bytes, "\x02"_bytes);
+    append_table(standard, 0x10, "\x01"_bytes, "\x00"_bytes);
+    append_gray_scan(standard, 0x4f);
+    append_end(standard);
+    auto baseline = lijpeg::decode(standard.as_slice());
+    ASSERT_TRUE(baseline.is_ok());
+    auto baseline_image = baseline.unwrap();
+    EXPECT_EQ(baseline_image.pixels.bytes(), "\xa8"_bytes);
+
+    auto frame                 = header_marker(standard.as_slice(), u8(0xc0)).unwrap();
+    standard[frame + usize(1)] = u8(0xc1);
+    auto ordinary              = lijpeg::decode(standard.as_slice());
+    ASSERT_TRUE(ordinary.is_ok());
+    auto ordinary_image = ordinary.unwrap();
+    EXPECT_TRUE(ordinary_image.header.mode == lijpeg::Mode::ExtendedSequential);
+    EXPECT_EQ(ordinary_image.pixels.bytes(), "\xa8"_bytes);
+
+    auto wide = gray_frame(0xc1, 8, 320, true);
+    append_table(wide, 0x00, "\x01"_bytes, "\x01"_bytes);
+    append_table(wide, 0x10, "\x01"_bytes, "\x00"_bytes);
+    append_gray_scan(wide, 0x5f);
+    append_end(wide);
+    auto opened = lijpeg::Decoder::open(wide.as_slice());
+    ASSERT_TRUE(opened.is_ok());
+    auto decoder = opened.unwrap();
+    EXPECT_TRUE(decoder.info().mode == lijpeg::Mode::ExtendedSequential);
+    auto decoded = rstd::move(decoder).decode();
+    ASSERT_TRUE(decoded.is_ok());
+    auto decoded_image = decoded.unwrap();
+    EXPECT_EQ(decoded_image.pixels.bytes(), "\xa8"_bytes);
+
+    frame                  = header_marker(wide.as_slice(), u8(0xc1)).unwrap();
+    wide[frame + usize(1)] = u8(0xc0);
+    EXPECT_TRUE(lijpeg::decode(wide.as_slice()).is_err());
+    wide[frame + usize(1)] = u8(0xc1);
+    wide[frame + usize(4)] = u8(12);
+    auto twelve_bit        = lijpeg::Decoder::open(wide.as_slice());
+    ASSERT_TRUE(twelve_bit.is_err());
+    EXPECT_TRUE(twelve_bit.unwrap_err().is_Unsupported());
+}
+
+TEST(Jpeg, SequentialScansFillOnlyMissingDefaultHuffmanTables) {
+    auto explicit_tables = gray_frame();
+    // These shorter DHTs assign the Annex K codes to the symbols used by this block.
+    append_table(explicit_tables, 0x00, "\x00\x01"_bytes, "\x00"_bytes);
+    append_table(explicit_tables, 0x10, "\x00\x02\x00\x03"_bytes, "\x01\x02\x03\x04\x00"_bytes);
+    append_gray_scan(explicit_tables, 0x2b);
+    append_end(explicit_tables);
+    auto explicit_image = lijpeg::decode(explicit_tables.as_slice());
+    ASSERT_TRUE(explicit_image.is_ok());
+    auto expected = explicit_image.unwrap();
+    EXPECT_EQ(expected.pixels.bytes(), "\x80"_bytes);
+
+    auto missing = gray_frame();
+    append_gray_scan(missing, 0x2b);
+    append_end(missing);
+    auto decoded = lijpeg::decode(missing.as_slice());
+    ASSERT_TRUE(decoded.is_ok());
+    auto missing_image = decoded.unwrap();
+    EXPECT_EQ(missing_image.pixels.bytes(), expected.pixels.bytes());
+
+    auto chroma_tables = gray_frame(0xc1);
+    append_gray_scan(chroma_tables, 0x0f, 0x11);
+    append_end(chroma_tables);
+    auto chroma = lijpeg::decode(chroma_tables.as_slice());
+    ASSERT_TRUE(chroma.is_ok());
+    auto chroma_image = chroma.unwrap();
+    EXPECT_EQ(chroma_image.pixels.bytes(), expected.pixels.bytes());
+
+    auto explicit_dc = gray_frame();
+    append_table(explicit_dc, 0x00, "\x01"_bytes, "\x00"_bytes);
+    append_gray_scan(explicit_dc, 0x57);
+    append_end(explicit_dc);
+    auto dc = lijpeg::decode(explicit_dc.as_slice());
+    ASSERT_TRUE(dc.is_ok());
+    auto dc_image = dc.unwrap();
+    EXPECT_EQ(dc_image.pixels.bytes(), expected.pixels.bytes());
+
+    auto explicit_ac = gray_frame();
+    append_table(explicit_ac, 0x10, "\x01"_bytes, "\x00"_bytes);
+    append_gray_scan(explicit_ac, 0x1f);
+    append_end(explicit_ac);
+    auto ac = lijpeg::decode(explicit_ac.as_slice());
+    ASSERT_TRUE(ac.is_ok());
+    auto ac_image = ac.unwrap();
+    EXPECT_EQ(ac_image.pixels.bytes(), expected.pixels.bytes());
+}
+
+TEST(Jpeg, RejectsMissingOrMalformedHuffmanTablesWithoutDefaults) {
+    for (auto selector : { 0x20u, 0x03u }) {
+        auto jpeg = gray_frame();
+        append_gray_scan(jpeg, 0x2b, selector);
+        append_end(jpeg);
+        auto decoded = lijpeg::decode(jpeg.as_slice());
+        ASSERT_TRUE(decoded.is_err());
+        EXPECT_TRUE(decoded.unwrap_err().is_InvalidData());
+    }
+
+    auto incomplete = gray_frame(0xc2);
+    append_gray_scan(incomplete, 0x3f, 0, 0, 0);
+    append_end(incomplete);
+    auto missing_dc = lijpeg::decode(incomplete.as_slice());
+    ASSERT_TRUE(missing_dc.is_err());
+    EXPECT_TRUE(missing_dc.unwrap_err().is_InvalidData());
+
+    auto progressive = gray_frame(0xc2);
+    append_table(progressive, 0x00, "\x01"_bytes, "\x00"_bytes);
+    append_gray_scan(progressive, 0x7f, 0, 0, 0);
+    append_gray_scan(progressive, 0x7f, 0, 1, 63);
+    append_end(progressive);
+    auto missing_ac = lijpeg::decode(progressive.as_slice());
+    ASSERT_TRUE(missing_ac.is_err());
+    EXPECT_TRUE(missing_ac.unwrap_err().is_InvalidData());
+
+    auto bad_table = gray_frame();
+    append_table(bad_table, 0x00, "\x03"_bytes, "\x00\x01\x02"_bytes);
+    append_gray_scan(bad_table, 0x2b);
+    append_end(bad_table);
+    auto bad = lijpeg::decode(bad_table.as_slice());
+    ASSERT_TRUE(bad.is_err());
+    EXPECT_TRUE(bad.unwrap_err().is_InvalidData());
+}
+
+TEST(Jpeg, CmykAndYcckExposeFourChannelSamplesAndAdobeConvention) {
+    struct Sample {
+        Option<u8>         transform;
+        bool               progressive;
+        lijpeg::ColorModel color;
+        bool               inverted;
+        slice<u8>          expected;
+    };
+    // JCS_CMYK output confirmed against libjpeg-turbo 3.1.4.1.
+    const Sample samples[] = {
+        { None(), false, lijpeg::ColorModel::Cmyk, false, "\x95\x5b\xcf\x35"_bytes },
+        { Some(u8(0)), false, lijpeg::ColorModel::Cmyk, true, "\x95\x5b\xcf\x35"_bytes },
+        { Some(u8(2)), false, lijpeg::ColorModel::Ycck, true, "\x00\x96\xac\x35"_bytes },
+        { Some(u8(2)), true, lijpeg::ColorModel::Ycck, true, "\x00\x96\xac\x35"_bytes },
+    };
+    for (const auto& sample : samples) {
+        auto jpeg   = four_component_frame(sample.transform, sample.progressive);
+        auto opened = lijpeg::Decoder::open(jpeg.as_slice());
+        ASSERT_TRUE(opened.is_ok());
+        auto decoder = opened.unwrap();
+        EXPECT_TRUE(decoder.info().color == sample.color);
+        EXPECT_TRUE(decoder.info().mode ==
+                    (sample.progressive ? lijpeg::Mode::Progressive : lijpeg::Mode::Baseline));
+        EXPECT_EQ(decoder.info().cmyk_inverted, sample.inverted);
+        auto decoded = rstd::move(decoder).decode();
+        ASSERT_TRUE(decoded.is_ok());
+        auto result = decoded.unwrap();
+        EXPECT_EQ(result.pixels.width(), u32(3));
+        EXPECT_EQ(result.pixels.height(), u32(2));
+        EXPECT_TRUE(result.pixels.format() == licolor::PixelFormat::Cmyk8);
+        EXPECT_EQ(result.pixels.stride(), usize(12));
+        auto pixels = result.pixels.bytes();
+        ASSERT_EQ(pixels.len(), usize(24));
+        for (usize offset {}; offset < pixels.len(); offset += usize(4)) {
+            auto packed =
+                slice<u8>::from_raw_parts(pixels.as_raw_ptr() + offset.to_primitive(), usize(4));
+            EXPECT_EQ(packed, sample.expected);
+        }
+    }
+
+    auto                 jpeg = four_component_frame(Some(u8(2)), false);
+    lijpeg::DecodeLimits limits;
+    limits.max_output_bytes = usize(23);
+    auto output_limit       = lijpeg::decode(jpeg.as_slice(), limits);
+    ASSERT_TRUE(output_limit.is_err());
+    EXPECT_TRUE(output_limit.unwrap_err().is_LimitExceeded());
+    limits.max_output_bytes = usize(24);
+    EXPECT_TRUE(lijpeg::decode(jpeg.as_slice(), limits).is_ok());
+
+    auto invalid_transform = four_component_frame(Some(u8(1)), false);
+    auto unsupported       = lijpeg::Decoder::open(invalid_transform.as_slice());
+    ASSERT_TRUE(unsupported.is_err());
+    EXPECT_TRUE(unsupported.unwrap_err().is_Unsupported());
 }

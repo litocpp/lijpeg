@@ -6,7 +6,8 @@ using namespace rstd::prelude;
 
 namespace lijpeg
 {
-using Block = array<rstd::int32_t, 64>;
+using Block                              = array<rstd::int32_t, 64>;
+inline constexpr unsigned max_components = 4;
 
 struct Component {
     unsigned       id {}, h {}, v {}, quant_table {};
@@ -22,7 +23,7 @@ struct Frame {
     Header    header;
     unsigned  count {}, max_h {}, max_v {};
     usize     mcu_cols {}, mcu_rows {};
-    Component components[3];
+    Component components[max_components];
 };
 
 struct ScanComponent {
@@ -31,7 +32,7 @@ struct ScanComponent {
 
 struct Scan {
     unsigned      count {};
-    ScanComponent components[3] {};
+    ScanComponent components[max_components] {};
     unsigned      ss {}, se {}, ah {}, al {};
 };
 

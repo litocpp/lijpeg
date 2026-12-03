@@ -34,14 +34,17 @@ using JpegResult = Result<T, Error>;
 enum class Mode
 {
     Baseline,
-    Progressive
+    Progressive,
+    ExtendedSequential
 };
 
 enum class ColorModel
 {
     Grayscale,
     YCbCr,
-    Rgb
+    Rgb,
+    Cmyk,
+    Ycck
 };
 
 struct Header {
@@ -49,6 +52,8 @@ struct Header {
     u32        height {};
     Mode       mode  = Mode::Baseline;
     ColorModel color = ColorModel::Grayscale;
+    // Adobe APP14 signals inverted values in the decoded CMYK output.
+    bool cmyk_inverted = false;
 };
 
 struct Image {

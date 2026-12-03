@@ -127,7 +127,7 @@ auto assign_coefficient(rstd::int32_t& value, rstd::int64_t next) noexcept -> bo
 class ScanReader {
     State&        state_;
     EntropyReader input_;
-    rstd::int32_t dc_predictors_[3] {};
+    rstd::int32_t dc_predictors_[max_components] {};
     unsigned      eob_blocks_   = 0;
     unsigned      next_restart_ = 0;
 
@@ -257,7 +257,7 @@ class ScanReader {
         if (index >= component.blocks.len()) return false;
         auto& block = component.blocks[index];
         auto& scan  = state_.scan;
-        if (state_.frame.header.mode == Mode::Baseline)
+        if (state_.frame.header.mode != Mode::Progressive)
             return dc(block, entry) && ac_first(block, entry, 1, 63);
         if (scan.ss == 0) return dc(block, entry);
         if (scan.ah == 0) return ac_first(block, entry, scan.ss, scan.se);
@@ -317,11 +317,22 @@ public:
     }
 };
 
-auto validate_scan(const State& state) -> bool {
-    const auto& scan     = state.scan;
-    const auto& frame    = state.frame;
-    auto        baseline = frame.header.mode == Mode::Baseline;
-    if (baseline) {
+auto prepare_huffman_table(State& state, unsigned category, unsigned index, bool use_default)
+    -> bool {
+    if (state.huffman_defined[category][index]) return true;
+    if (! use_default) return false;
+    auto table = make_default_huffman(category, index);
+    if (table.is_err()) return false;
+    state.tables[category][index]          = table.unwrap();
+    state.huffman_defined[category][index] = true;
+    return true;
+}
+
+auto prepare_scan(State& state) -> bool {
+    const auto& scan       = state.scan;
+    const auto& frame      = state.frame;
+    const bool  sequential = frame.header.mode != Mode::Progressive;
+    if (sequential) {
         if (scan.ss != 0 || scan.se != 63 || scan.ah != 0 || scan.al != 0) return false;
     } else if (scan.ss > scan.se || scan.se > 63 || scan.al > 13 ||
                (scan.ah != 0 && scan.ah != scan.al + 1) ||
@@ -331,9 +342,11 @@ auto validate_scan(const State& state) -> bool {
 
     for (unsigned index = 0; index < scan.count; ++index) {
         const auto& entry = scan.components[index];
-        if ((baseline || (scan.ss == 0 && scan.ah == 0)) && ! state.huffman_defined[0][entry.dc])
+        if ((sequential || (scan.ss == 0 && scan.ah == 0)) &&
+            ! prepare_huffman_table(state, 0, entry.dc, sequential))
             return false;
-        if ((baseline || scan.ss != 0) && ! state.huffman_defined[1][entry.ac]) return false;
+        if ((sequential || scan.ss != 0) && ! prepare_huffman_table(state, 1, entry.ac, sequential))
+            return false;
         const auto& component = frame.components[entry.index];
         if (scan.ss != 0 && component.progression[usize(0)] < 0) return false;
         auto expected = scan.ah == 0 ? -1 : static_cast<int>(scan.ah);
@@ -345,7 +358,7 @@ auto validate_scan(const State& state) -> bool {
 } // namespace
 
 auto decode_scan(State& state, slice<u8> input) -> JpegResult<empty> {
-    if (! validate_scan(state)) return Err(Error::InvalidData().at(state.position));
+    if (! prepare_scan(state)) return Err(Error::InvalidData().at(state.position));
     auto decoded = ScanReader(state, input).read();
     if (decoded.is_err()) return Err(decoded.unwrap_err());
     const auto& scan = state.scan;

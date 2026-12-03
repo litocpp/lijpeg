@@ -17,6 +17,7 @@ enum Marker : unsigned
 {
     Tem            = 0x01,
     SofBaseline    = 0xc0,
+    SofExtended    = 0xc1,
     SofProgressive = 0xc2,
     Dht            = 0xc4,
     Dac            = 0xcc,
@@ -88,7 +89,7 @@ constexpr auto ceil_div(size_t n, size_t d) noexcept -> size_t {
     return (n + d - 1) / d;
 }
 
-auto parse_frame(Frame& frame, Segment segment) -> JpegResult<empty> {
+auto parse_frame(Frame& frame, Segment segment, Mode mode) -> JpegResult<empty> {
     auto bytes = segment.payload;
     if (frame.count != 0 || bytes.len() < usize(6))
         return Err(Error::InvalidData().at(segment.offset));
@@ -98,13 +99,13 @@ auto parse_frame(Frame& frame, Segment segment) -> JpegResult<empty> {
     auto width  = be16(bytes, usize(3));
     auto height = be16(bytes, usize(1));
     if (width == 0) return Err(Error::InvalidData().at(segment.offset));
-    if (height == 0 || value(bytes, usize(0)) != 8 || (count != 1 && count != 3))
+    if (height == 0 || value(bytes, usize(0)) != 8 || (count != 1 && count != 3 && count != 4))
         return Err(Error::Unsupported().at(segment.offset));
 
     frame.count         = count;
     frame.header.width  = u32(width);
     frame.header.height = u32(height);
-    frame.header.mode   = segment.marker == SofProgressive ? Mode::Progressive : Mode::Baseline;
+    frame.header.mode   = mode;
     for (unsigned index = 0; index < count; ++index) {
         auto  start           = usize(6 + 3 * index);
         auto& component       = frame.components[index];
@@ -238,6 +239,15 @@ auto identify_color(State& state, usize offset) -> JpegResult<empty> {
     auto& frame = state.frame;
     if (frame.count == 1) {
         frame.header.color = ColorModel::Grayscale;
+    } else if (frame.count == 4) {
+        frame.header.color = ColorModel::Cmyk;
+        if (state.adobe_transform.is_some()) {
+            auto transform = *state.adobe_transform;
+            if (transform != u8(0) && transform != u8(2))
+                return Err(Error::Unsupported().at(offset));
+            frame.header.color         = transform == u8(0) ? ColorModel::Cmyk : ColorModel::Ycck;
+            frame.header.cmyk_inverted = true;
+        }
     } else if (state.jfif) {
         frame.header.color = ColorModel::YCbCr;
     } else if (state.adobe_transform.is_some()) {
@@ -259,8 +269,11 @@ auto read_until_scan(State& state, slice<u8> input) -> JpegResult<bool> {
         auto              segment = read.unwrap();
         JpegResult<empty> parsed  = Ok(empty {});
         switch (segment.marker) {
-        case SofBaseline:
-        case SofProgressive: parsed = parse_frame(state.frame, segment); break;
+        case SofBaseline: parsed = parse_frame(state.frame, segment, Mode::Baseline); break;
+        case SofExtended:
+            parsed = parse_frame(state.frame, segment, Mode::ExtendedSequential);
+            break;
+        case SofProgressive: parsed = parse_frame(state.frame, segment, Mode::Progressive); break;
         case Dqt: parsed = parse_quantization(state, segment); break;
         case Dht: parsed = parse_huffman(state, segment); break;
         case Dri:
