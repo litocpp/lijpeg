@@ -1,10 +1,66 @@
 module lijpeg:entropy;
+import :input;
 import :state;
 import :types;
+import :entropy_tables;
 
 using namespace rstd::prelude;
 
 namespace lijpeg
 {
-auto decode_scan(State& state, slice<u8> input) -> JpegResult<empty>;
+class EntropyReader {
+    Input*        input_;
+    Option<Error> error_;
+    unsigned      byte_ = 0, remaining_ = 0;
+
+    auto peek(usize ahead, unsigned& value) -> bool;
+    auto refill() -> bool;
+    auto discard_padding() noexcept -> bool;
+
+public:
+    explicit EntropyReader(Input& input): input_(&input) {}
+
+    auto position() const noexcept -> usize;
+    auto take_error() -> Error;
+    auto bit(unsigned& value) -> bool;
+    auto bits(unsigned length, unsigned& value) -> bool;
+    auto magnitude(unsigned length, rstd::int32_t& value) -> bool;
+    auto symbol(const HuffmanTable& table, unsigned& symbol) -> bool;
+    auto restart(unsigned expected) -> bool;
+    auto finish() -> bool;
+};
+
+class ScanReader {
+    State*        state_;
+    EntropyReader input_;
+    usize         columns_, rows_, rows_read_ {};
+    rstd::int32_t dc_predictors_[max_components] {};
+    unsigned      eob_blocks_ = 0, next_restart_ = 0, interval_remaining_;
+    bool          row_storage_, failed_ = false, finished_ = false;
+
+    ScanReader(State& state, Input& input, bool row_storage);
+    auto dc(Block& block, const ScanComponent& entry) -> bool;
+    auto eob_run(unsigned length) -> bool;
+    auto ac_first(Block& block, const ScanComponent& entry, unsigned start, unsigned end) -> bool;
+    auto refine(rstd::int32_t& coefficient, unsigned quantum) -> bool;
+    auto refine_rest(Block& block, unsigned start, unsigned end, unsigned quantum) -> bool;
+    auto ac_refine(Block& block, const ScanComponent& entry) -> bool;
+    auto read_block(Component& component, const ScanComponent& entry, usize x, usize y) -> bool;
+    auto read_mcu(usize x, usize y) -> bool;
+
+public:
+    ScanReader(const ScanReader&)                    = delete;
+    auto operator=(const ScanReader&) -> ScanReader& = delete;
+    ScanReader(ScanReader&&)                         = default;
+    auto operator=(ScanReader&&) -> ScanReader&      = default;
+
+    static auto open(State& state, Input& input, bool row_storage = false)
+        -> JpegResult<ScanReader>;
+    auto read_row() -> JpegResult<empty>;
+    auto finish() -> JpegResult<empty>;
+    auto rows() const noexcept -> usize { return rows_; }
+    auto rows_read() const noexcept -> usize { return rows_read_; }
+};
+
+auto decode_scan(State& state, Input& input) -> JpegResult<empty>;
 } // namespace lijpeg

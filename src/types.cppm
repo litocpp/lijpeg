@@ -15,7 +15,8 @@ class Error {
               (Unsupported),
               (LimitExceeded),
               (Allocation),
-              (InvalidState))
+              (InvalidState),
+              (Io, (rstd::io::Error cause;)))
 
 private:
     usize offset_ {};
@@ -104,6 +105,9 @@ struct Impl<fmt::Display, lijpeg::Error> : ImplBase<lijpeg::Error> {
             RSTD_CASE(InvalidState) {
                 return write("invalid decoder state"_str);
             }
+            RSTD_CASE(Io, cause) {
+                return write("I/O failed"_str) && f.write_fmt(fmt::Arguments::make(": {}", cause));
+            }
         }
         return false;
     }
@@ -111,5 +115,14 @@ struct Impl<fmt::Display, lijpeg::Error> : ImplBase<lijpeg::Error> {
 template<>
 struct Impl<fmt::Debug, lijpeg::Error> : Impl<fmt::Display, lijpeg::Error> {};
 template<>
-struct Impl<error::Error, lijpeg::Error> : DefaultInImpl<error::Error, lijpeg::Error> {};
+struct Impl<error::Error, lijpeg::Error> : DefaultInImpl<error::Error, lijpeg::Error> {
+    auto source() const noexcept -> Option<error::ErrorRef> {
+        RSTD_MATCH(this->self()) {
+            RSTD_CASE(Io, cause) {
+                return Some(dyn<error::Error>::from_ref(cause));
+            }
+        default: return None();
+        }
+    }
+};
 } // namespace rstd

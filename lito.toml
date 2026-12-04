@@ -11,7 +11,7 @@ archive = "lijpeg"
 
 [[test]]
 name = "lijpeg-tests"
-sources = ["tests/main.cpp", "tests/jpeg.cpp"]
+sources = ["tests/main.cpp", "tests/jpeg.cpp", "tests/stream.cpp"]
 
 [profile.base]
 exceptions = false

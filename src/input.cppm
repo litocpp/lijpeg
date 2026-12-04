@@ -1,0 +1,35 @@
+module lijpeg:input;
+import :types;
+
+using namespace rstd::prelude;
+
+namespace lijpeg
+{
+class Input {
+    slice<u8>                        bytes_;
+    Option<Box<dyn<rstd::io::Read>>> reader_;
+    Vec<u8>                          buffer_;
+    usize                            position_ {}, begin_ {}, end_ {};
+    usize                            input_limit_ {}, buffer_limit_ {};
+    bool                             eof_ = false;
+
+    auto available(usize count, bool read_ahead) -> JpegResult<slice<u8>>;
+
+public:
+    explicit Input(slice<u8> bytes, usize position = {}): bytes_(bytes), position_(position) {}
+    Input(Box<dyn<rstd::io::Read>> reader, usize max_input_bytes, usize max_buffer_bytes)
+        : reader_(Some(rstd::move(reader))),
+          input_limit_(max_input_bytes),
+          buffer_limit_(rstd::min(max_input_bytes, max_buffer_bytes)) {}
+
+    auto position() const noexcept -> usize { return position_; }
+    auto buffer_bytes() const noexcept -> usize { return buffer_.capacity(); }
+    auto peek(usize ahead = {}) -> JpegResult<u8>;
+    void consume(usize count) noexcept;
+    // The view is valid until the next read.
+    auto take(usize count) -> JpegResult<slice<u8>>;
+    auto discard(usize count) -> JpegResult<empty>;
+};
+
+auto next_marker(Input& input) -> JpegResult<unsigned>;
+} // namespace lijpeg
