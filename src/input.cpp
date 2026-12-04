@@ -34,17 +34,16 @@ auto Input::available(usize count, bool read_ahead) -> JpegResult<slice<u8>> {
     if (begin_ != usize()) {
         end_ -= begin_;
         if (end_ != usize()) {
-            auto* bytes = buffer_.as_mut_slice().as_raw_ptr();
-            [[unsafe]] {
-                __builtin_memmove(bytes, bytes + begin_.to_primitive(), end_.to_primitive());
-            }
+            auto bytes = buffer_.deref_mut();
+            rstd::slice_::copy_from_slice(bytes.subslice(usize(), end_),
+                                          bytes.as_ref().subslice(begin_, end_));
         }
         begin_ = usize();
     }
     while (end_ < count) {
         auto maximum = rstd::min(buffer_.len(), input_limit_ - position_);
         auto amount  = (read_ahead ? maximum : count) - end_;
-        auto target  = buffer_.as_mut_slice().as_mut_ref().subslice(end_, amount);
+        auto target  = buffer_.deref_mut().subslice(end_, amount);
         auto read    = (*reader_)->read(target);
         if (read.is_err()) {
             auto error = read.unwrap_err();

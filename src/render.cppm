@@ -22,12 +22,12 @@ struct ComponentSamples {
 auto scaled_dimension(u32 size, unsigned block_size) noexcept -> u32;
 
 class BandRenderer {
-    Vec<u8>          planes_[max_components];
-    ComponentSamples samples_[max_components];
-    usize            rows_per_band_ {};
-    usize            slots_ {};
-    u32              width_ {};
-    bool             scaled_ {}, needs_next_band_ {};
+    array<Vec<u8>, max_components>          planes_;
+    array<ComponentSamples, max_components> samples_;
+    usize                                   rows_per_band_ {};
+    usize                                   slots_ {};
+    u32                                     width_ {};
+    bool                                    scaled_ {}, needs_next_band_ {};
 
 public:
     static auto make(const Frame& frame, unsigned block_size, usize max_bytes)

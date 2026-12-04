@@ -11,20 +11,19 @@ namespace lijpeg
 {
 namespace
 {
-using rstd::byte;
 using rstd::size_t;
 
-auto to_sample(double coefficient_result) noexcept -> byte {
+auto to_sample(double coefficient_result) noexcept -> u8 {
     const auto sample = coefficient_result + 128.5;
-    if (sample <= 0) return static_cast<byte>(0);
-    if (sample >= 255) return static_cast<byte>(255);
-    return static_cast<byte>(sample);
+    if (sample <= 0) return u8();
+    if (sample >= 255) return u8(255);
+    return u8(static_cast<rstd::uint8_t>(sample));
 }
 
 auto is_dc_only_progressive(const Frame& frame) noexcept -> bool {
     if (frame.header.mode != Mode::Progressive) return false;
     for (unsigned c = 0; c < frame.count; ++c) {
-        const auto& progression = frame.components[c].progression;
+        const auto& progression = frame.components[usize(c)].progression;
         for (usize k(1); k < usize(64); ++k)
             if (progression[k] >= 0) return false;
     }
@@ -34,7 +33,7 @@ auto is_dc_only_progressive(const Frame& frame) noexcept -> bool {
 template<unsigned Size>
 void reconstruct(const Component&        component,
                  const ComponentSamples& geometry,
-                 byte*                   destination,
+                 mut_ref<u8[]>           destination,
                  usize                   first_block_row,
                  usize                   block_rows,
                  bool                    smooth = false) noexcept {
@@ -51,17 +50,16 @@ void reconstruct(const Component&        component,
         const auto remaining = height - first_block_row.to_primitive() * Size - top;
         const auto rows      = rstd::min(remaining, size_t(Size));
         for (usize block_x {}; block_x < component.blocks_wide; ++block_x) {
-            const auto* block = &blocks[block_y * component.block_stride + block_x];
             if constexpr (Size == 8) {
-                if (smooth) {
+                if (smooth)
                     smoothed = smooth_dc_block(component, block_x, first_block_row + block_y);
-                    block    = &smoothed;
-                }
             }
+            const auto& block =
+                Size == 8 && smooth ? smoothed : blocks[block_y * component.block_stride + block_x];
             const auto used_coefficients = Size == 1 ? usize(1) : usize(64);
             for (usize k {}; k < used_coefficients; ++k) {
-                coefficients[k] = f64(static_cast<double>((*block)[k]) *
-                                      component.quantization[k].to_primitive());
+                coefficients[k] =
+                    f64(static_cast<double>(block[k]) * component.quantization[k].to_primitive());
             }
             if constexpr (Size == 8)
                 liffto::inverse_dct_8x8(coefficients, samples);
@@ -71,9 +69,9 @@ void reconstruct(const Component&        component,
             const auto left    = block_x.to_primitive() * Size;
             const auto columns = rstd::min(width - left, size_t(Size));
             for (size_t y = 0; y < rows; ++y) {
-                auto* row = destination + (top + y) * width + left;
+                auto row = destination.subslice(usize((top + y) * width + left), usize(columns));
                 for (size_t x = 0; x < columns; ++x) {
-                    row[x] = to_sample(samples[usize(y * Size + x)].to_primitive());
+                    row[usize(x)] = to_sample(samples[usize(y * Size + x)].to_primitive());
                 }
             }
         }
@@ -154,20 +152,19 @@ auto sample_at(const Row&              read_row,
                size_t                  x,
                size_t                  y,
                bool                    scaled) noexcept -> u8 {
-    if (plane.upsampling == Upsampling::Direct)
-        return u8(static_cast<rstd::uint8_t>(read_row(y)[x]));
+    if (plane.upsampling == Upsampling::Direct) return read_row(y)[usize(x)];
     if (plane.upsampling == Upsampling::Replicate) {
-        const auto* row = read_row(y * plane.v / frame.max_v);
-        return u8(static_cast<rstd::uint8_t>(row[x * plane.h / frame.max_h]));
+        const auto row = read_row(y * plane.v / frame.max_v);
+        return row[usize(x * plane.h / frame.max_h)];
     }
 
     const auto horizontal = axis(x, plane.h, frame.max_h, plane.width.to_primitive());
     const auto vertical   = axis(y, plane.v, frame.max_v, plane.height.to_primitive());
     auto       blend_row  = [&](size_t row) noexcept {
-        const auto* samples = read_row(row);
-        return static_cast<unsigned>(samples[horizontal.lower]) *
+        const auto samples = read_row(row);
+        return unsigned(samples[usize(horizontal.lower)].to_primitive()) *
                    (horizontal.denominator - horizontal.upper_weight) +
-               static_cast<unsigned>(samples[horizontal.upper]) * horizontal.upper_weight;
+               unsigned(samples[usize(horizontal.upper)].to_primitive()) * horizontal.upper_weight;
     };
     const auto value = blend_row(vertical.lower) * (vertical.denominator - vertical.upper_weight) +
                        blend_row(vertical.upper) * vertical.upper_weight;
@@ -183,33 +180,34 @@ auto sample_at(const Row&              read_row,
 }
 
 template<typename Rows>
-void write_color_row(const Frame&            frame,
-                     const ComponentSamples* geometry,
-                     u32                     width,
-                     size_t                  y,
-                     byte*                   destination,
-                     const Rows&             rows,
-                     bool                    scaled) noexcept {
+void write_color_row(const Frame&                                   frame,
+                     const array<ComponentSamples, max_components>& geometry,
+                     u32                                            width,
+                     size_t                                         y,
+                     mut_ref<u8[]>                                  destination,
+                     const Rows&                                    rows,
+                     bool                                           scaled) noexcept {
     const auto color       = frame.header.color;
     const auto ycck        = color == ColorModel::Ycck;
     const auto convert_ycc = color == ColorModel::YCbCr || ycck;
     for (size_t x = 0; x < width.to_primitive(); ++x) {
-        u8 samples[max_components];
+        array<u8, max_components> samples;
         for (unsigned c = 0; c < frame.count; ++c) {
             auto read_row = [&](size_t row) noexcept {
                 return rows(c, row);
             };
-            samples[c] = sample_at(read_row, geometry[c], frame, x, y, scaled);
+            samples[usize(c)] = sample_at(read_row, geometry[usize(c)], frame, x, y, scaled);
         }
         if (convert_ycc) {
-            auto rgb = licolor::ycbcr601_full_range_to_rgb8(samples[0], samples[1], samples[2]);
+            auto rgb = licolor::ycbcr601_full_range_to_rgb8(
+                samples[usize(0)], samples[usize(1)], samples[usize(2)]);
             if (ycck) rgb = { u8(255) - rgb.red, u8(255) - rgb.green, u8(255) - rgb.blue };
-            samples[0] = rgb.red;
-            samples[1] = rgb.green;
-            samples[2] = rgb.blue;
+            samples[usize(0)] = rgb.red;
+            samples[usize(1)] = rgb.green;
+            samples[usize(2)] = rgb.blue;
         }
         for (unsigned c = 0; c < frame.count; ++c)
-            *destination++ = static_cast<byte>(samples[c].to_primitive());
+            destination[usize(x * frame.count + c)] = samples[usize(c)];
     }
 }
 
@@ -240,24 +238,24 @@ auto BandRenderer::make(const Frame& frame, unsigned block_size, usize max_bytes
     renderer.width_               = scaled_dimension(frame.header.width, block_size);
     renderer.scaled_              = block_size != 8;
     renderer.needs_next_band_     = ! renderer.scaled_;
-    const auto bands = single_component ? frame.components[0].blocks_high : frame.mcu_rows;
+    const auto bands = single_component ? frame.components[usize(0)].blocks_high : frame.mcu_rows;
     for (unsigned c = 0; c < frame.count; ++c) {
-        auto samples = component_samples(frame, frame.components[c], block_size);
+        auto samples = component_samples(frame, frame.components[usize(c)], block_size);
         if (samples.upsampling == Upsampling::Interpolate && samples.v != frame.max_v)
             renderer.needs_next_band_ = true;
-        renderer.samples_[c] = samples;
+        renderer.samples_[usize(c)] = samples;
     }
     renderer.slots_ = rstd::min(usize(renderer.needs_next_band_ ? 3 : 1), bands);
     for (unsigned c = 0; c < frame.count; ++c) {
-        const auto& component = frame.components[c];
-        const auto& samples   = renderer.samples_[c];
+        const auto& component = frame.components[usize(c)];
+        const auto& samples   = renderer.samples_[usize(c)];
         const auto  rows =
             renderer.slots_ * block_rows_per_band(frame, component) * usize(samples.block_size);
         auto size = samples.width.checked_mul(rows);
         if (size.is_none()) return Err(Error::LimitExceeded());
         const auto bytes = size.unwrap();
         if (bytes > max_bytes) return Err(Error::LimitExceeded());
-        auto& plane = renderer.planes_[c];
+        auto& plane = renderer.planes_[usize(c)];
         if (plane.try_reserve_exact(bytes).is_err()) return Err(Error::Allocation());
         plane.resize(bytes, u8());
         max_bytes -= bytes;
@@ -274,11 +272,11 @@ auto BandRenderer::buffer_bytes() const noexcept -> usize {
 void BandRenderer::push(const Frame& frame, usize band) noexcept {
     const auto slot = band % slots_;
     for (unsigned c = 0; c < frame.count; ++c) {
-        const auto& component  = frame.components[c];
-        const auto& samples    = samples_[c];
+        const auto& component  = frame.components[usize(c)];
+        const auto& samples    = samples_[usize(c)];
         const auto  block_rows = block_rows_per_band(frame, component);
-        const auto  offset     = slot * block_rows * usize(samples.block_size) * samples.width;
-        auto*       output     = planes_[c].as_mut_slice().as_raw_ptr() + offset.to_primitive();
+        const auto  length     = block_rows * usize(samples.block_size) * samples.width;
+        auto        output     = planes_[usize(c)].deref_mut().subslice(slot * length, length);
         const auto  first      = band * block_rows;
         switch (samples.block_size) {
         case 1: reconstruct<1>(component, samples, output, first, block_rows); break;
@@ -291,59 +289,66 @@ void BandRenderer::push(const Frame& frame, usize band) noexcept {
 
 void BandRenderer::render_row(const Frame& frame, usize y, mut_ref<u8[]> output) const noexcept {
     auto row_at = [&](unsigned c, size_t row) noexcept {
-        const auto& component = frame.components[c];
-        const auto& samples   = samples_[c];
+        const auto& component = frame.components[usize(c)];
+        const auto& samples   = samples_[usize(c)];
         const auto  ring_rows =
             (slots_ * block_rows_per_band(frame, component) * usize(samples.block_size))
                 .to_primitive();
         const auto ring_row = row % ring_rows;
-        return planes_[c].as_slice().as_raw_ptr() + ring_row * samples.width.to_primitive();
+        return planes_[usize(c)].as_slice().subslice(usize(ring_row) * samples.width,
+                                                     samples.width);
     };
     if (frame.header.color == ColorModel::Grayscale) {
-        rstd::mem::memcpy(output.as_raw_ptr(), row_at(0, y.to_primitive()), samples_[0].width);
+        rstd::slice_::copy_from_slice(output, row_at(0, y.to_primitive()));
         return;
     }
-    write_color_row(
-        frame, samples_, width_, y.to_primitive(), output.as_raw_ptr(), row_at, scaled_);
+    write_color_row(frame, samples_, width_, y.to_primitive(), output, row_at, scaled_);
 }
 
 auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBuffer> {
     auto allocated = licolor::PixelBuffer::make(
         frame.header.width, frame.header.height, frame.header.pixel_format(), max_output);
     if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
-    auto       pixels      = allocated.unwrap();
-    auto*      destination = pixels.bytes_mut().as_raw_ptr();
-    const auto smooth      = is_dc_only_progressive(frame);
+    auto       pixels = allocated.unwrap();
+    const auto smooth = is_dc_only_progressive(frame);
     if (frame.header.color == ColorModel::Grayscale) {
-        const auto& component = frame.components[0];
+        const auto& component = frame.components[usize(0)];
         const auto  samples   = component_samples(frame, component, 8);
-        reconstruct<8>(component, samples, destination, usize(), component.blocks_high, smooth);
+        reconstruct<8>(
+            component, samples, pixels.view_mut().bytes, usize(), component.blocks_high, smooth);
         return Ok(rstd::move(pixels));
     }
 
-    Vec<u8>          planes[max_components];
-    const byte*      data[max_components];
-    ComponentSamples samples[max_components];
+    array<Vec<u8>, max_components>          planes;
+    array<ComponentSamples, max_components> samples;
     for (unsigned c = 0; c < frame.count; ++c) {
-        const auto& component = frame.components[c];
-        samples[c]            = component_samples(frame, component, 8);
-        auto size             = samples[c].width.checked_mul(samples[c].height);
+        const auto& component = frame.components[usize(c)];
+        samples[usize(c)]     = component_samples(frame, component, 8);
+        auto size             = samples[usize(c)].width.checked_mul(samples[usize(c)].height);
         if (size.is_none()) return Err(Error::LimitExceeded());
         const auto sample_count = size.unwrap();
-        if (planes[c].try_reserve_exact(sample_count).is_err()) return Err(Error::Allocation());
-        planes[c].resize(sample_count, u8());
-        auto* plane = planes[c].as_mut_slice().as_raw_ptr();
-        reconstruct<8>(component, samples[c], plane, usize(), component.blocks_high, smooth);
-        data[c] = plane;
+        if (planes[usize(c)].try_reserve_exact(sample_count).is_err())
+            return Err(Error::Allocation());
+        planes[usize(c)].resize(sample_count, u8());
+        reconstruct<8>(component,
+                       samples[usize(c)],
+                       planes[usize(c)].deref_mut(),
+                       usize(),
+                       component.blocks_high,
+                       smooth);
     }
 
-    const auto stride = pixels.stride().to_primitive();
-    auto       row_at = [&](unsigned c, size_t row) noexcept {
-        return data[c] + row * samples[c].width.to_primitive();
+    const auto row_at = [&](unsigned c, size_t row) noexcept {
+        const auto width = samples[usize(c)].width;
+        return planes[usize(c)].as_slice().subslice(usize(row) * width, width);
     };
-    for (size_t y = 0; y < frame.header.height.to_primitive(); ++y) {
-        write_color_row(
-            frame, samples, frame.header.width, y, destination + y * stride, row_at, false);
+    {
+        auto destination = pixels.view_mut();
+        for (usize y {}; y < usize(frame.header.height.to_primitive()); ++y) {
+            auto row = destination.bytes.subslice(y * destination.stride, destination.stride);
+            write_color_row(
+                frame, samples, frame.header.width, y.to_primitive(), row, row_at, false);
+        }
     }
     return Ok(rstd::move(pixels));
 }

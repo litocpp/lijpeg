@@ -275,8 +275,8 @@ TEST(Jpeg, RejectsWrongRestartAndTruncation) {
     EXPECT_TRUE(wrong_restart.unwrap_err().is_InvalidData());
 
     auto data       = jpeg_fixtures::ycbcr420_progressive;
-    auto header_cut = slice<u8>::from_raw_parts(data.as_raw_ptr(), usize(8));
-    auto scan_cut   = slice<u8>::from_raw_parts(data.as_raw_ptr(), data.len() - usize(12));
+    auto header_cut = data.subslice(usize(), usize(8));
+    auto scan_cut   = data.subslice(usize(), data.len() - usize(12));
     for (auto truncated : { header_cut, scan_cut }) {
         auto result = lijpeg::decode(truncated);
         ASSERT_TRUE(result.is_err());
@@ -464,8 +464,7 @@ TEST(Jpeg, CmykAndYcckExposeFourChannelSamplesAndAdobeConvention) {
         auto pixels = result.pixels.bytes();
         ASSERT_EQ(pixels.len(), usize(24));
         for (usize offset {}; offset < pixels.len(); offset += usize(4)) {
-            auto packed =
-                slice<u8>::from_raw_parts(pixels.as_raw_ptr() + offset.to_primitive(), usize(4));
+            auto packed = pixels.subslice(offset, usize(4));
             EXPECT_EQ(packed, sample.expected);
         }
     }
@@ -565,7 +564,7 @@ TEST(Jpeg, VerticalTwofoldChromaRoundsTiesByOutputRow) {
             auto expected = "\x80\x80\x80"_bytes;
             if (y >= 15) expected = "\x80\x80\x82"_bytes;
             if (y == 17) expected = "\x80\x7f\x84"_bytes;
-            auto actual = slice<u8>::from_raw_parts(pixels.as_raw_ptr() + 3 * y, usize(3));
+            auto actual = pixels.subslice(usize(3 * y), usize(3));
             EXPECT_EQ(actual, expected);
         }
     }
@@ -608,8 +607,7 @@ TEST(Jpeg, DcOnlyProgressiveSmoothsNeighborsAndCroppedEdges) {
         expect_sample_near(after[index], u8(sample.progressive));
     }
 
-    auto no_eoi     = slice<u8>::from_raw_parts(progressive.as_slice().as_raw_ptr(),
-                                                progressive.len() - usize(2));
+    auto no_eoi     = progressive.as_slice().subslice(usize(), progressive.len() - usize(2));
     auto incomplete = lijpeg::decode(no_eoi);
     ASSERT_TRUE(incomplete.is_err());
     EXPECT_TRUE(incomplete.unwrap_err().is_UnexpectedEof());

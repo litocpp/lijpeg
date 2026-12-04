@@ -9,10 +9,10 @@ using namespace rstd::literals;
 namespace
 {
 struct Fragmented {
-    slice<u8> bytes;
-    usize*    position;
-    usize     fragment;
-    usize     fail_at = usize::MAX;
+    slice<u8>      bytes;
+    mut_ref<usize> position;
+    usize          fragment;
+    usize          fail_at = usize::MAX;
 };
 } // namespace
 
@@ -22,7 +22,7 @@ template<>
 struct Impl<io::Read, Fragmented> : DefaultInImpl<io::Read, Fragmented> {
     auto read(mut_ref<u8[]> output) -> io::Result<usize> {
         auto& reader   = this->self();
-        auto& position = *reader.position;
+        auto& position = reader.position.get_mut();
         if (position >= reader.fail_at)
             return Err(io::Error::from_kind({ io::ErrorKind::BrokenPipe }));
         auto n = rstd::min(output.len(), reader.bytes.len() - position);
@@ -42,7 +42,8 @@ auto stream(slice<u8>            bytes,
             usize                fragment,
             lijpeg::DecodeLimits limits = {},
             usize fail_at               = usize::MAX) -> lijpeg::JpegResult<lijpeg::StreamDecoder> {
-    auto input = Box<dyn<rstd::io::Read>>::make(Fragmented { bytes, &position, fragment, fail_at });
+    auto input = Box<dyn<rstd::io::Read>>::make(
+        Fragmented { bytes, mut_ref<usize>::from_ref(position), fragment, fail_at });
     return lijpeg::StreamDecoder::open(rstd::move(input), limits, usize(16 * 1024));
 }
 } // namespace

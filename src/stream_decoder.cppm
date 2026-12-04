@@ -25,8 +25,8 @@ enum class Scale
 };
 
 class StreamDecoder {
-    StreamDecoderState* state_;
-    explicit StreamDecoder(StreamDecoderState* state) noexcept: state_(state) {}
+    Option<Box<StreamDecoderState>> state_;
+    explicit StreamDecoder(Box<StreamDecoderState> state) noexcept;
 
 public:
     StreamDecoder(StreamDecoder&& other) noexcept;

@@ -54,7 +54,7 @@ auto be16(slice<u8> bytes, usize index) noexcept -> unsigned {
 }
 
 auto subspan(slice<u8> bytes, usize start, usize count) noexcept -> slice<u8> {
-    return slice<u8>::from_raw_parts(bytes.as_raw_ptr() + start.to_primitive(), count);
+    return bytes.subslice(start, count);
 }
 
 auto standalone(unsigned marker) noexcept -> bool {
@@ -114,7 +114,7 @@ auto parse_frame(Frame& frame, Segment segment, Mode mode) -> JpegResult<empty> 
     frame.header.mode   = mode;
     for (unsigned index = 0; index < count; ++index) {
         auto  start           = usize(6 + 3 * index);
-        auto& component       = frame.components[index];
+        auto& component       = frame.components[usize(index)];
         auto  sampling        = value(bytes, start + usize(1));
         component.id          = value(bytes, start);
         component.h           = sampling >> 4;
@@ -124,7 +124,7 @@ auto parse_frame(Frame& frame, Segment segment, Mode mode) -> JpegResult<empty> 
             component.quant_table >= 4)
             return Err(Error::InvalidData().at(segment.offset));
         for (unsigned earlier = 0; earlier < index; ++earlier)
-            if (frame.components[earlier].id == component.id)
+            if (frame.components[usize(earlier)].id == component.id)
                 return Err(Error::InvalidData().at(segment.offset));
         if (component.h > frame.max_h) frame.max_h = component.h;
         if (component.v > frame.max_v) frame.max_v = component.v;
@@ -133,7 +133,7 @@ auto parse_frame(Frame& frame, Segment segment, Mode mode) -> JpegResult<empty> 
     frame.mcu_cols = usize(ceil_div(width, 8 * frame.max_h));
     frame.mcu_rows = usize(ceil_div(height, 8 * frame.max_v));
     for (unsigned index = 0; index < count; ++index) {
-        auto& component         = frame.components[index];
+        auto& component         = frame.components[usize(index)];
         component.sample_width  = usize(ceil_div(width * component.h, frame.max_h));
         component.sample_height = usize(ceil_div(height * component.v, frame.max_v));
         component.blocks_wide   = usize(ceil_div(component.sample_width.to_primitive(), 8));
@@ -158,11 +158,11 @@ auto parse_quantization(State& state, Segment segment) -> JpegResult<empty> {
         for (unsigned i = 0; i < 64; ++i) {
             auto sample = precision == 0 ? value(data, offset) : be16(data, offset);
             if (sample == 0) return Err(Error::InvalidData().at(segment.offset));
-            state.quantization_tables[index][usize(zigzag[i])] = u16(sample);
+            state.quantization_tables[usize(index)][usize(zigzag[usize(i)])] = u16(sample);
             offset += width;
         }
-        state.quantization_defined[index] = true;
-        state.quantization_wide[index]    = precision != 0;
+        state.quantization_defined[usize(index)] = true;
+        state.quantization_wide[usize(index)]    = precision != 0;
     }
     return Ok(empty {});
 }
@@ -184,8 +184,8 @@ auto parse_huffman(State& state, Segment segment) -> JpegResult<empty> {
             return Err(Error::InvalidData().at(segment.offset));
         auto table = make_huffman(lengths, subspan(data, offset, usize(symbol_count)));
         if (table.is_err()) return Err(rstd::move(table.unwrap_err()).at(segment.offset));
-        state.tables[category][index]          = table.unwrap();
-        state.huffman_defined[category][index] = true;
+        state.tables[usize(category)][usize(index)]          = table.unwrap();
+        state.huffman_defined[usize(category)][usize(index)] = true;
         offset += usize(symbol_count);
     }
     return Ok(empty {});
@@ -193,7 +193,7 @@ auto parse_huffman(State& state, Segment segment) -> JpegResult<empty> {
 
 auto component_index(const Frame& frame, unsigned id) noexcept -> unsigned {
     for (unsigned i = 0; i < frame.count; ++i)
-        if (frame.components[i].id == id) return i;
+        if (frame.components[usize(i)].id == id) return i;
     return frame.count;
 }
 
@@ -217,10 +217,10 @@ auto parse_scan(State& state, Segment segment) -> JpegResult<empty> {
         auto ac     = tables & 15;
         if (index == frame.count || (component_mask & (1u << index)) != 0 || dc >= 4 || ac >= 4)
             return Err(Error::InvalidData().at(segment.offset));
-        auto& component = frame.components[index];
+        auto& component = frame.components[usize(index)];
         blocks_per_mcu += component.h * component.v;
         component_mask |= 1u << index;
-        scan.components[i] = { index, dc, ac };
+        scan.components[usize(i)] = { index, dc, ac };
     }
     if (count > 1 && blocks_per_mcu > 10) return Err(Error::InvalidData().at(segment.offset));
     auto start         = usize(1 + 2 * count);
@@ -261,8 +261,8 @@ auto identify_color(State& state, usize offset) -> JpegResult<empty> {
         if (transform > u8(1)) return Err(Error::Unsupported().at(offset));
         frame.header.color = transform == u8(0) ? ColorModel::Rgb : ColorModel::YCbCr;
     } else {
-        bool rgb           = frame.components[0].id == 'R' && frame.components[1].id == 'G' &&
-                             frame.components[2].id == 'B';
+        bool rgb = frame.components[usize(0)].id == 'R' && frame.components[usize(1)].id == 'G' &&
+                   frame.components[usize(2)].id == 'B';
         frame.header.color = rgb ? ColorModel::Rgb : ColorModel::YCbCr;
     }
     return Ok(empty {});
@@ -277,12 +277,12 @@ auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage) -> Jpe
         return component.block_stride * rows;
     };
     for (unsigned i = 0; i < frame.count; ++i) {
-        auto count = blocks(frame.components[i]);
+        auto count = blocks(frame.components[usize(i)]);
         if (count > maximum / usize(sizeof(Block))) return Err(Error::LimitExceeded());
         maximum -= count * usize(sizeof(Block));
     }
     for (unsigned i = 0; i < frame.count; ++i) {
-        auto& component = frame.components[i];
+        auto& component = frame.components[usize(i)];
         auto  count     = blocks(component);
         if (component.blocks.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
         component.blocks.resize(count, Block {});
@@ -350,13 +350,13 @@ auto read_header(State& state, Input& input) -> JpegResult<empty> {
 
 auto latch_quantization(State& state) -> JpegResult<empty> {
     for (unsigned i = 0; i < state.scan.count; ++i) {
-        auto& component = state.frame.components[state.scan.components[i].index];
+        auto& component = state.frame.components[usize(state.scan.components[usize(i)].index)];
         if (component.quant_set) continue;
         auto index = component.quant_table;
-        if (! state.quantization_defined[index] ||
-            (state.frame.header.mode == Mode::Baseline && state.quantization_wide[index]))
+        if (! state.quantization_defined[usize(index)] ||
+            (state.frame.header.mode == Mode::Baseline && state.quantization_wide[usize(index)]))
             return Err(Error::InvalidData().at(state.position));
-        component.quantization = state.quantization_tables[index];
+        component.quantization = state.quantization_tables[usize(index)];
         component.quant_set    = true;
     }
     return Ok(empty {});
@@ -412,7 +412,7 @@ auto decode_frame(State& state, Input& input, DecodeLimits limits) -> JpegResult
         if (! next.unwrap()) break;
     }
     for (unsigned i = 0; i < frame.count; ++i)
-        if (frame.components[i].progression[usize()] < 0)
+        if (frame.components[usize(i)].progression[usize()] < 0)
             return Err(Error::InvalidData().at(state.position));
     auto pixels = render(frame, limits.max_output_bytes);
     if (pixels.is_err()) return Err(pixels.unwrap_err());

@@ -14,6 +14,7 @@ name = "lijpeg-tests"
 sources = ["tests/main.cpp", "tests/jpeg.cpp", "tests/stream.cpp"]
 
 [profile.base]
+safety = true
 exceptions = false
 rtti = false
 

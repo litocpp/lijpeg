@@ -9,16 +9,16 @@ using namespace rstd::prelude;
 namespace lijpeg
 {
 class EntropyReader {
-    Input*        input_;
-    Option<Error> error_;
-    unsigned      byte_ = 0, remaining_ = 0;
+    mut_ref<Input> input_;
+    Option<Error>  error_;
+    unsigned       byte_ = 0, remaining_ = 0;
 
     auto peek(usize ahead, unsigned& value) -> bool;
     auto refill() -> bool;
     auto discard_padding() noexcept -> bool;
 
 public:
-    explicit EntropyReader(Input& input): input_(&input) {}
+    explicit EntropyReader(Input& input): input_(mut_ref<Input>::from_ref(input)) {}
 
     auto position() const noexcept -> usize;
     auto take_error() -> Error;
@@ -31,12 +31,12 @@ public:
 };
 
 class ScanReader {
-    State*        state_;
-    EntropyReader input_;
-    usize         columns_, rows_, rows_read_ {};
-    rstd::int32_t dc_predictors_[max_components] {};
-    unsigned      eob_blocks_ = 0, next_restart_ = 0, interval_remaining_;
-    bool          row_storage_, failed_ = false, finished_ = false;
+    mut_ref<State>                       state_;
+    EntropyReader                        input_;
+    usize                                columns_, rows_, rows_read_ {};
+    array<rstd::int32_t, max_components> dc_predictors_ {};
+    unsigned                             eob_blocks_ = 0, next_restart_ = 0, interval_remaining_;
+    bool                                 row_storage_, failed_ = false, finished_ = false;
 
     ScanReader(State& state, Input& input, bool row_storage);
     auto dc(Block& block, const ScanComponent& entry) -> bool;

@@ -46,7 +46,7 @@ struct StreamDecoderState {
                             bands.is_some() ? bands->buffer_bytes() : usize() };
         for (unsigned c = 0; c < state.frame.count; ++c)
             usage.coefficient_bytes +=
-                state.frame.components[c].blocks.capacity() * usize(sizeof(Block));
+                state.frame.components[usize(c)].blocks.capacity() * usize(sizeof(Block));
         return usage;
     }
 
@@ -102,7 +102,8 @@ struct StreamDecoderState {
         auto done = scan->finish();
         if (done.is_err()) return done;
         scan = None();
-        for (unsigned c = 0; c < state.frame.count; ++c) state.frame.components[c].blocks = {};
+        for (unsigned c = 0; c < state.frame.count; ++c)
+            state.frame.components[usize(c)].blocks = {};
         auto next = read_until_scan(state, input);
         if (next.is_err()) return Err(next.unwrap_err());
         if (next.unwrap()) return Err(Error::InvalidData().at(input.position()));
@@ -111,33 +112,19 @@ struct StreamDecoderState {
     }
 };
 
-namespace
-{
-void destroy(StreamDecoderState* state) noexcept {
-    if (state) {
-        [[unsafe]] {
-            Box<StreamDecoderState>::from_raw(
-                rstd::mut_ptr<StreamDecoderState>::from_raw_parts(state));
-        }
-    }
+StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
+    : state_(Some(rstd::move(state))) {
 }
-} // namespace
 
-StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept
-    : state_(rstd::exchange(other.state_, nullptr)) {
+StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept: state_(other.state_.take()) {
 }
 
 auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& {
-    if (this != &other) {
-        destroy(state_);
-        state_ = rstd::exchange(other.state_, nullptr);
-    }
+    if (this != &other) state_ = other.state_.take();
     return *this;
 }
 
-StreamDecoder::~StreamDecoder() {
-    destroy(state_);
-}
+StreamDecoder::~StreamDecoder() = default;
 
 auto StreamDecoder::open(Box<dyn<rstd::io::Read>> input,
                          DecodeLimits             limits,
@@ -148,20 +135,20 @@ auto StreamDecoder::open(Box<dyn<rstd::io::Read>> input,
     auto state  = allocated.unwrap();
     auto header = read_header(state->state, state->input);
     if (header.is_err()) return Err(header.unwrap_err());
-    return Ok(StreamDecoder(rstd::move(state).into_raw().as_raw_ptr()));
+    return Ok(StreamDecoder(rstd::move(state)));
 }
 
 auto StreamDecoder::info() const& noexcept -> const Header& {
     static constexpr Header empty_header {};
-    return state_ ? state_->state.frame.header : empty_header;
+    return state_.is_some() ? (*state_)->state.frame.header : empty_header;
 }
 
 auto StreamDecoder::supports_rows() const noexcept -> bool {
-    return state_ && state_->supports_rows();
+    return state_.is_some() && (*state_)->supports_rows();
 }
 
 auto StreamDecoder::set_scale(Scale scale) -> JpegResult<empty> {
-    if (! state_ || state_->failed || state_->complete || state_->scan.is_some())
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete || (*state_)->scan.is_some())
         return Err(Error::InvalidState());
     switch (scale) {
     case Scale::Full:
@@ -170,47 +157,48 @@ auto StreamDecoder::set_scale(Scale scale) -> JpegResult<empty> {
     case Scale::Eighth: break;
     default: return Err(Error::Unsupported());
     }
-    if (scale != Scale::Full && ! state_->supports_rows()) return Err(Error::Unsupported());
-    state_->block_size = 8 / static_cast<unsigned>(scale);
+    if (scale != Scale::Full && ! (*state_)->supports_rows()) return Err(Error::Unsupported());
+    (*state_)->block_size = 8 / static_cast<unsigned>(scale);
     return Ok(empty {});
 }
 
 auto StreamDecoder::output_info() const noexcept -> Header {
-    return state_ ? state_->output_info() : Header {};
+    return state_.is_some() ? (*state_)->output_info() : Header {};
 }
 
 auto StreamDecoder::buffer_usage() const noexcept -> BufferUsage {
-    return state_ ? state_->buffer_usage() : BufferUsage {};
+    return state_.is_some() ? (*state_)->buffer_usage() : BufferUsage {};
 }
 
 auto StreamDecoder::read_row(mut_ref<u8[]> output) -> JpegResult<empty> {
-    if (! state_ || state_->failed || state_->complete) return Err(Error::InvalidState());
-    if (! state_->supports_rows()) return Err(Error::Unsupported());
-    const auto header = state_->output_info();
-    if (state_->output_row >= usize(header.height.to_primitive()))
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete)
+        return Err(Error::InvalidState());
+    if (! (*state_)->supports_rows()) return Err(Error::Unsupported());
+    const auto header = (*state_)->output_info();
+    if ((*state_)->output_row >= usize(header.height.to_primitive()))
         return Err(Error::InvalidState());
     if (output.len() !=
         usize(header.width.to_primitive()) * licolor::pixel_bytes(header.pixel_format()))
         return Err(Error::InvalidData());
-    auto read = state_->read_row(output);
-    if (read.is_err()) state_->failed = true;
+    auto read = (*state_)->read_row(output);
+    if (read.is_err()) (*state_)->failed = true;
     return read;
 }
 
 auto StreamDecoder::finish() -> JpegResult<empty> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
-    if (state_->complete) return Ok(empty {});
-    if (! state_->supports_rows()) return Err(Error::Unsupported());
-    auto finished = state_->finish();
-    if (finished.is_err()) state_->failed = true;
+    if (state_.is_none() || (*state_)->failed) return Err(Error::InvalidState());
+    if ((*state_)->complete) return Ok(empty {});
+    if (! (*state_)->supports_rows()) return Err(Error::Unsupported());
+    auto finished = (*state_)->finish();
+    if (finished.is_err()) (*state_)->failed = true;
     return finished;
 }
 
 auto StreamDecoder::decode() && -> JpegResult<Image> {
-    if (! state_ || state_->failed || state_->complete || state_->scan.is_some())
+    if (state_.is_none() || (*state_)->failed || (*state_)->complete || (*state_)->scan.is_some())
         return Err(Error::InvalidState());
-    if (state_->block_size != 8) return Err(Error::Unsupported());
-    state_->complete = true;
-    return decode_frame(state_->state, state_->input, state_->limits);
+    if ((*state_)->block_size != 8) return Err(Error::Unsupported());
+    (*state_)->complete = true;
+    return decode_frame((*state_)->state, (*state_)->input, (*state_)->limits);
 }
 } // namespace lijpeg
