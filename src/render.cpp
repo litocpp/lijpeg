@@ -31,45 +31,100 @@ auto is_dc_only_progressive(const Frame& frame) noexcept -> bool {
     return true;
 }
 
-void reconstruct(const Component& component,
-                 byte*            destination,
-                 usize            first_block_row,
-                 usize            block_rows,
-                 bool             smooth) noexcept {
-    array<f64, 64> coefficients;
-    array<f64, 64> samples;
-    Block          smoothed;
-    const auto     width  = component.sample_width.to_primitive();
-    const auto     height = component.sample_height.to_primitive();
-    const auto     blocks = component.blocks.as_slice();
+template<unsigned Size>
+void reconstruct(const Component&        component,
+                 const ComponentSamples& geometry,
+                 byte*                   destination,
+                 usize                   first_block_row,
+                 usize                   block_rows,
+                 bool                    smooth = false) noexcept {
+    array<f64, 64>          coefficients;
+    array<f64, Size * Size> samples;
+    Block                   smoothed;
+    const auto              width  = geometry.width.to_primitive();
+    const auto              height = geometry.height.to_primitive();
+    const auto              blocks = component.blocks.as_slice();
     // Coefficient storage starts at first_block_row, while image edges are absolute.
     const auto block_limit = rstd::min(block_rows, component.blocks_high - first_block_row);
     for (usize block_y {}; block_y < block_limit; ++block_y) {
-        const auto top       = block_y.to_primitive() * 8;
-        const auto remaining = height - first_block_row.to_primitive() * 8 - top;
-        const auto rows      = remaining < 8 ? remaining : 8;
+        const auto top       = block_y.to_primitive() * Size;
+        const auto remaining = height - first_block_row.to_primitive() * Size - top;
+        const auto rows      = rstd::min(remaining, size_t(Size));
         for (usize block_x {}; block_x < component.blocks_wide; ++block_x) {
             const auto* block = &blocks[block_y * component.block_stride + block_x];
-            if (smooth) {
-                smoothed = smooth_dc_block(component, block_x, first_block_row + block_y);
-                block    = &smoothed;
+            if constexpr (Size == 8) {
+                if (smooth) {
+                    smoothed = smooth_dc_block(component, block_x, first_block_row + block_y);
+                    block    = &smoothed;
+                }
             }
-            for (usize k {}; k < usize(64); ++k) {
+            const auto used_coefficients = Size == 1 ? usize(1) : usize(64);
+            for (usize k {}; k < used_coefficients; ++k) {
                 coefficients[k] = f64(static_cast<double>((*block)[k]) *
                                       component.quantization[k].to_primitive());
             }
-            liffto::inverse_dct_8x8(coefficients, samples);
+            if constexpr (Size == 8)
+                liffto::inverse_dct_8x8(coefficients, samples);
+            else
+                liffto::inverse_dct_8x8_reduced<Size>(coefficients, samples);
 
-            const auto left    = block_x.to_primitive() * 8;
-            const auto columns = width - left < 8 ? width - left : 8;
+            const auto left    = block_x.to_primitive() * Size;
+            const auto columns = rstd::min(width - left, size_t(Size));
             for (size_t y = 0; y < rows; ++y) {
                 auto* row = destination + (top + y) * width + left;
                 for (size_t x = 0; x < columns; ++x) {
-                    row[x] = to_sample(samples[usize(y * 8 + x)].to_primitive());
+                    row[x] = to_sample(samples[usize(y * Size + x)].to_primitive());
                 }
             }
         }
     }
+}
+
+auto upsampling(const Frame& frame, const ComponentSamples& plane, unsigned block_size) noexcept
+    -> Upsampling {
+    const auto same_h   = plane.h == frame.max_h;
+    const auto same_v   = plane.v == frame.max_v;
+    const auto double_h = plane.h * 2 == frame.max_h;
+    const auto double_v = plane.v * 2 == frame.max_v;
+    const auto narrow   = plane.width <= usize(2);
+    if (same_h && same_v) return Upsampling::Direct;
+    if (block_size == 8) {
+        // Keep the existing full-size upsampling for fractional and uncommon layouts.
+        const auto wide      = (plane.h * 3 == frame.max_h || plane.h * 4 == frame.max_h) &&
+                               frame.max_v % plane.v == 0;
+        const auto narrow_2x = double_h && narrow && (same_v || double_v);
+        return wide || narrow_2x ? Upsampling::Replicate : Upsampling::Interpolate;
+    }
+
+    // Turbo uses context rows for 2x vertical interpolation except at 1/8 scale.
+    const auto integral = frame.max_h % plane.h == 0 && frame.max_v % plane.v == 0;
+    const auto fancy    = (same_h && double_v) || (double_h && ! narrow && (same_v || double_v));
+    return ! integral || (block_size > 1 && fancy) ? Upsampling::Interpolate
+                                                   : Upsampling::Replicate;
+}
+
+template<typename Size>
+auto reduced_extent(Size extent, unsigned block_size) noexcept -> Size {
+    const auto divisor = Size(8 / block_size);
+    return extent / divisor + Size(extent % divisor != Size());
+}
+
+auto component_samples(const Frame& frame, const Component& component, unsigned block_size) noexcept
+    -> ComponentSamples {
+    auto component_size = block_size;
+    // A larger component IDCT can replace an integral upsampling pass on both axes.
+    while (component_size < 8 &&
+           (frame.max_h * block_size) % (component.h * component_size * 2) == 0 &&
+           (frame.max_v * block_size) % (component.v * component_size * 2) == 0)
+        component_size *= 2;
+    const auto component_scale = component_size / block_size;
+    auto       plane = ComponentSamples { component_size,
+                                          component.h * component_scale,
+                                          component.v * component_scale,
+                                          reduced_extent(component.sample_width, component_size),
+                                          reduced_extent(component.sample_height, component_size) };
+    plane.upsampling = upsampling(frame, plane, block_size);
+    return plane;
 }
 
 struct SampleAxis {
@@ -93,28 +148,22 @@ auto axis(size_t pixel, unsigned sampling, unsigned max_sampling, size_t extent)
 }
 
 template<typename Row>
-auto sample_at(const Row&       read_row,
-               const Component& component,
-               const Frame&     frame,
-               size_t           x,
-               size_t           y) noexcept -> u8 {
-    const auto width = component.sample_width.to_primitive();
-    if (component.h == frame.max_h && component.v == frame.max_v)
+auto sample_at(const Row&              read_row,
+               const ComponentSamples& plane,
+               const Frame&            frame,
+               size_t                  x,
+               size_t                  y,
+               bool                    scaled) noexcept -> u8 {
+    if (plane.upsampling == Upsampling::Direct)
         return u8(static_cast<rstd::uint8_t>(read_row(y)[x]));
-
-    // Turbo uses its generic replication path for 3x/4x horizontal expansion.
-    const auto wide_ratio   = (component.h * 3 == frame.max_h || component.h * 4 == frame.max_h) &&
-                              frame.max_v % component.v == 0;
-    const auto narrow_plane = component.h * 2 == frame.max_h && width <= 2 &&
-                              (component.v == frame.max_v || component.v * 2 == frame.max_v);
-    if (wide_ratio || narrow_plane) {
-        const auto* row = read_row(y * component.v / frame.max_v);
-        return u8(static_cast<rstd::uint8_t>(row[x * component.h / frame.max_h]));
+    if (plane.upsampling == Upsampling::Replicate) {
+        const auto* row = read_row(y * plane.v / frame.max_v);
+        return u8(static_cast<rstd::uint8_t>(row[x * plane.h / frame.max_h]));
     }
 
-    const auto horizontal = axis(x, component.h, frame.max_h, width);
-    const auto vertical = axis(y, component.v, frame.max_v, component.sample_height.to_primitive());
-    auto       blend_row = [&](size_t row) noexcept {
+    const auto horizontal = axis(x, plane.h, frame.max_h, plane.width.to_primitive());
+    const auto vertical   = axis(y, plane.v, frame.max_v, plane.height.to_primitive());
+    auto       blend_row  = [&](size_t row) noexcept {
         const auto* samples = read_row(row);
         return static_cast<unsigned>(samples[horizontal.lower]) *
                    (horizontal.denominator - horizontal.upper_weight) +
@@ -123,25 +172,34 @@ auto sample_at(const Row&       read_row,
     const auto value = blend_row(vertical.lower) * (vertical.denominator - vertical.upper_weight) +
                        blend_row(vertical.upper) * vertical.upper_weight;
     const auto denominator = horizontal.denominator * vertical.denominator;
-    // Turbo's vertical-only 2x filter rounds ties down on even output rows.
+    // The fancy 2x paths use an alternating tie bias.
+    const auto vertical_tie = plane.v * 2 == frame.max_v;
     const auto round_half_down =
-        component.h == frame.max_h && component.v * 2 == frame.max_v && y % 2 == 0;
+        (plane.h == frame.max_h && vertical_tie && y % 2 == 0) ||
+        (scaled && plane.h * 2 == frame.max_h &&
+         (plane.v == frame.max_v ? x % 2 == 0 : vertical_tie && x % 2 == 1));
     const auto bias = round_half_down ? (denominator - 1) / 2 : denominator / 2;
     return u8(static_cast<rstd::uint8_t>((value + bias) / denominator));
 }
 
 template<typename Rows>
-void write_color_row(const Frame& frame, size_t y, byte* destination, const Rows& rows) noexcept {
+void write_color_row(const Frame&            frame,
+                     const ComponentSamples* geometry,
+                     u32                     width,
+                     size_t                  y,
+                     byte*                   destination,
+                     const Rows&             rows,
+                     bool                    scaled) noexcept {
     const auto color       = frame.header.color;
     const auto ycck        = color == ColorModel::Ycck;
     const auto convert_ycc = color == ColorModel::YCbCr || ycck;
-    for (size_t x = 0; x < frame.header.width.to_primitive(); ++x) {
+    for (size_t x = 0; x < width.to_primitive(); ++x) {
         u8 samples[max_components];
         for (unsigned c = 0; c < frame.count; ++c) {
             auto read_row = [&](size_t row) noexcept {
                 return rows(c, row);
             };
-            samples[c] = sample_at(read_row, frame.components[c], frame, x, y);
+            samples[c] = sample_at(read_row, geometry[c], frame, x, y, scaled);
         }
         if (convert_ycc) {
             auto rgb = licolor::ycbcr601_full_range_to_rgb8(samples[0], samples[1], samples[2]);
@@ -170,16 +228,32 @@ auto map_pixel_error(licolor::PixelError error) -> Error {
 }
 } // namespace
 
-auto BandRenderer::make(const Frame& frame, usize max_bytes) -> JpegResult<BandRenderer> {
+auto scaled_dimension(u32 size, unsigned block_size) noexcept -> u32 {
+    return reduced_extent(size, block_size);
+}
+
+auto BandRenderer::make(const Frame& frame, unsigned block_size, usize max_bytes)
+    -> JpegResult<BandRenderer> {
     BandRenderer renderer;
     const auto   single_component = frame.count == 1;
-    renderer.rows_per_band_       = usize(8 * (single_component ? 1u : frame.max_v));
+    renderer.rows_per_band_       = usize(block_size * (single_component ? 1u : frame.max_v));
+    renderer.width_               = scaled_dimension(frame.header.width, block_size);
+    renderer.scaled_              = block_size != 8;
+    renderer.needs_next_band_     = ! renderer.scaled_;
     const auto bands = single_component ? frame.components[0].blocks_high : frame.mcu_rows;
-    renderer.slots_  = rstd::min(usize(3), bands);
+    for (unsigned c = 0; c < frame.count; ++c) {
+        auto samples = component_samples(frame, frame.components[c], block_size);
+        if (samples.upsampling == Upsampling::Interpolate && samples.v != frame.max_v)
+            renderer.needs_next_band_ = true;
+        renderer.samples_[c] = samples;
+    }
+    renderer.slots_ = rstd::min(usize(renderer.needs_next_band_ ? 3 : 1), bands);
     for (unsigned c = 0; c < frame.count; ++c) {
         const auto& component = frame.components[c];
-        const auto  rows      = renderer.slots_ * block_rows_per_band(frame, component) * usize(8);
-        auto        size      = component.sample_width.checked_mul(rows);
+        const auto& samples   = renderer.samples_[c];
+        const auto  rows =
+            renderer.slots_ * block_rows_per_band(frame, component) * usize(samples.block_size);
+        auto size = samples.width.checked_mul(rows);
         if (size.is_none()) return Err(Error::LimitExceeded());
         const auto bytes = size.unwrap();
         if (bytes > max_bytes) return Err(Error::LimitExceeded());
@@ -201,31 +275,36 @@ void BandRenderer::push(const Frame& frame, usize band) noexcept {
     const auto slot = band % slots_;
     for (unsigned c = 0; c < frame.count; ++c) {
         const auto& component  = frame.components[c];
+        const auto& samples    = samples_[c];
         const auto  block_rows = block_rows_per_band(frame, component);
-        const auto  offset     = slot * block_rows * usize(8) * component.sample_width;
-        reconstruct(component,
-                    planes_[c].as_mut_slice().as_raw_ptr() + offset.to_primitive(),
-                    band * block_rows,
-                    block_rows,
-                    false);
+        const auto  offset     = slot * block_rows * usize(samples.block_size) * samples.width;
+        auto*       output     = planes_[c].as_mut_slice().as_raw_ptr() + offset.to_primitive();
+        const auto  first      = band * block_rows;
+        switch (samples.block_size) {
+        case 1: reconstruct<1>(component, samples, output, first, block_rows); break;
+        case 2: reconstruct<2>(component, samples, output, first, block_rows); break;
+        case 4: reconstruct<4>(component, samples, output, first, block_rows); break;
+        case 8: reconstruct<8>(component, samples, output, first, block_rows); break;
+        }
     }
 }
 
 void BandRenderer::render_row(const Frame& frame, usize y, mut_ref<u8[]> output) const noexcept {
     auto row_at = [&](unsigned c, size_t row) noexcept {
         const auto& component = frame.components[c];
+        const auto& samples   = samples_[c];
         const auto  ring_rows =
-            (slots_ * block_rows_per_band(frame, component) * usize(8)).to_primitive();
+            (slots_ * block_rows_per_band(frame, component) * usize(samples.block_size))
+                .to_primitive();
         const auto ring_row = row % ring_rows;
-        return planes_[c].as_slice().as_raw_ptr() +
-               ring_row * component.sample_width.to_primitive();
+        return planes_[c].as_slice().as_raw_ptr() + ring_row * samples.width.to_primitive();
     };
     if (frame.header.color == ColorModel::Grayscale) {
-        rstd::mem::memcpy(
-            output.as_raw_ptr(), row_at(0, y.to_primitive()), frame.components[0].sample_width);
+        rstd::mem::memcpy(output.as_raw_ptr(), row_at(0, y.to_primitive()), samples_[0].width);
         return;
     }
-    write_color_row(frame, y.to_primitive(), output.as_raw_ptr(), row_at);
+    write_color_row(
+        frame, samples_, width_, y.to_primitive(), output.as_raw_ptr(), row_at, scaled_);
 }
 
 auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBuffer> {
@@ -237,30 +316,34 @@ auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBu
     const auto smooth      = is_dc_only_progressive(frame);
     if (frame.header.color == ColorModel::Grayscale) {
         const auto& component = frame.components[0];
-        reconstruct(component, destination, usize(), component.blocks_high, smooth);
+        const auto  samples   = component_samples(frame, component, 8);
+        reconstruct<8>(component, samples, destination, usize(), component.blocks_high, smooth);
         return Ok(rstd::move(pixels));
     }
 
-    Vec<u8>     planes[max_components];
-    const byte* data[max_components];
+    Vec<u8>          planes[max_components];
+    const byte*      data[max_components];
+    ComponentSamples samples[max_components];
     for (unsigned c = 0; c < frame.count; ++c) {
         const auto& component = frame.components[c];
-        auto        size      = component.sample_width.checked_mul(component.sample_height);
+        samples[c]            = component_samples(frame, component, 8);
+        auto size             = samples[c].width.checked_mul(samples[c].height);
         if (size.is_none()) return Err(Error::LimitExceeded());
         const auto sample_count = size.unwrap();
         if (planes[c].try_reserve_exact(sample_count).is_err()) return Err(Error::Allocation());
         planes[c].resize(sample_count, u8());
         auto* plane = planes[c].as_mut_slice().as_raw_ptr();
-        reconstruct(component, plane, usize(), component.blocks_high, smooth);
+        reconstruct<8>(component, samples[c], plane, usize(), component.blocks_high, smooth);
         data[c] = plane;
     }
 
     const auto stride = pixels.stride().to_primitive();
     auto       row_at = [&](unsigned c, size_t row) noexcept {
-        return data[c] + row * frame.components[c].sample_width.to_primitive();
+        return data[c] + row * samples[c].width.to_primitive();
     };
     for (size_t y = 0; y < frame.header.height.to_primitive(); ++y) {
-        write_color_row(frame, y, destination + y * stride, row_at);
+        write_color_row(
+            frame, samples, frame.header.width, y, destination + y * stride, row_at, false);
     }
     return Ok(rstd::move(pixels));
 }

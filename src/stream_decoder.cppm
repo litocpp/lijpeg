@@ -16,6 +16,14 @@ struct BufferUsage {
     usize sample_bytes {};
 };
 
+enum class Scale
+{
+    Full    = 1,
+    Half    = 2,
+    Quarter = 4,
+    Eighth  = 8
+};
+
 class StreamDecoder {
     StreamDecoderState* state_;
     explicit StreamDecoder(StreamDecoderState* state) noexcept: state_(state) {}
@@ -34,12 +42,16 @@ public:
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;
     auto supports_rows() const noexcept -> bool;
+    // Configures single-scan baseline row output before decoding starts.
+    auto set_scale(Scale scale) -> JpegResult<empty>;
+    // Scaled row dimensions round up. info() retains the encoded dimensions.
+    auto output_info() const noexcept -> Header;
     // Byte capacities currently retained by this row session, excluding caller output.
     auto buffer_usage() const noexcept -> BufferUsage;
     auto read_row(mut_ref<u8[]> output) -> JpegResult<empty>;
     // Verifies remaining scan data and markers through EOI in a row session.
     auto finish() -> JpegResult<empty>;
-    // Uses full-frame coefficient reconstruction before any rows have been read.
+    // Uses full-frame coefficient reconstruction with Scale::Full before reading rows.
     auto decode() && -> JpegResult<Image>;
 };
 } // namespace lijpeg

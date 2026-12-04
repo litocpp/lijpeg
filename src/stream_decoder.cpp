@@ -18,8 +18,9 @@ struct StreamDecoderState {
     Option<ScanReader>   scan;
     Option<BandRenderer> bands;
     usize                output_row {};
-    bool                 failed   = false;
-    bool                 complete = false;
+    unsigned             block_size = 8;
+    bool                 failed     = false;
+    bool                 complete   = false;
 
     StreamDecoderState(Box<dyn<rstd::io::Read>> reader,
                        DecodeLimits             limits,
@@ -30,6 +31,13 @@ struct StreamDecoderState {
 
     auto supports_rows() const noexcept -> bool {
         return state.frame.header.mode == Mode::Baseline && state.scan.count == state.frame.count;
+    }
+
+    auto output_info() const noexcept -> Header {
+        auto header   = state.frame.header;
+        header.width  = scaled_dimension(header.width, block_size);
+        header.height = scaled_dimension(header.height, block_size);
+        return header;
     }
 
     auto buffer_usage() const noexcept -> BufferUsage {
@@ -60,15 +68,18 @@ struct StreamDecoderState {
         auto prepared = prepare_scan();
         if (prepared.is_err()) return prepared;
         if (bands.is_none()) {
-            const auto usage     = buffer_usage();
-            auto       allocated = BandRenderer::make(
-                state.frame, max_working_bytes - usage.input_bytes - usage.coefficient_bytes);
+            const auto usage = buffer_usage();
+            auto       allocated =
+                BandRenderer::make(state.frame,
+                                   block_size,
+                                   max_working_bytes - usage.input_bytes - usage.coefficient_bytes);
             if (allocated.is_err())
                 return Err(rstd::move(allocated.unwrap_err()).at(input.position()));
             bands = Some(allocated.unwrap());
         }
-        const auto current  = output_row / bands->rows_per_band();
-        const auto required = rstd::min(current + usize(1), scan->rows() - usize(1));
+        const auto current = output_row / bands->rows_per_band();
+        const auto required =
+            rstd::min(current + usize(bands->needs_next_band() ? 1 : 0), scan->rows() - usize(1));
         while (scan->rows_read() <= required) {
             const auto band = scan->rows_read();
             auto       read = scan->read_row();
@@ -149,6 +160,25 @@ auto StreamDecoder::supports_rows() const noexcept -> bool {
     return state_ && state_->supports_rows();
 }
 
+auto StreamDecoder::set_scale(Scale scale) -> JpegResult<empty> {
+    if (! state_ || state_->failed || state_->complete || state_->scan.is_some())
+        return Err(Error::InvalidState());
+    switch (scale) {
+    case Scale::Full:
+    case Scale::Half:
+    case Scale::Quarter:
+    case Scale::Eighth: break;
+    default: return Err(Error::Unsupported());
+    }
+    if (scale != Scale::Full && ! state_->supports_rows()) return Err(Error::Unsupported());
+    state_->block_size = 8 / static_cast<unsigned>(scale);
+    return Ok(empty {});
+}
+
+auto StreamDecoder::output_info() const noexcept -> Header {
+    return state_ ? state_->output_info() : Header {};
+}
+
 auto StreamDecoder::buffer_usage() const noexcept -> BufferUsage {
     return state_ ? state_->buffer_usage() : BufferUsage {};
 }
@@ -156,7 +186,7 @@ auto StreamDecoder::buffer_usage() const noexcept -> BufferUsage {
 auto StreamDecoder::read_row(mut_ref<u8[]> output) -> JpegResult<empty> {
     if (! state_ || state_->failed || state_->complete) return Err(Error::InvalidState());
     if (! state_->supports_rows()) return Err(Error::Unsupported());
-    const auto& header = state_->state.frame.header;
+    const auto header = state_->output_info();
     if (state_->output_row >= usize(header.height.to_primitive()))
         return Err(Error::InvalidState());
     if (output.len() !=
@@ -179,6 +209,7 @@ auto StreamDecoder::finish() -> JpegResult<empty> {
 auto StreamDecoder::decode() && -> JpegResult<Image> {
     if (! state_ || state_->failed || state_->complete || state_->scan.is_some())
         return Err(Error::InvalidState());
+    if (state_->block_size != 8) return Err(Error::Unsupported());
     state_->complete = true;
     return decode_frame(state_->state, state_->input, state_->limits);
 }

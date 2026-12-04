@@ -95,11 +95,69 @@ TEST(JpegStream, ProgressiveAndSeparatedBaselineUsePreparedFullDecode) {
         ASSERT_TRUE(opened.is_ok());
         auto reader = opened.unwrap();
         EXPECT_FALSE(reader.supports_rows());
+        auto scaled = reader.set_scale(lijpeg::Scale::Half);
+        ASSERT_TRUE(scaled.is_err());
+        EXPECT_TRUE(scaled.unwrap_err().is_Unsupported());
         EXPECT_LT(position, bytes.len());
         auto decoded = rstd::move(reader).decode();
         ASSERT_TRUE(decoded.is_ok());
         auto output = decoded.unwrap();
         EXPECT_EQ(output.pixels.bytes(), expected.pixels.bytes());
+        EXPECT_EQ(position, bytes.len());
+    }
+}
+
+TEST(JpegStream, ReducedIdctRowsRoundUpAndReusePreparedHeader) {
+    const auto bytes = jpeg_fixtures::gray_baseline;
+    struct Case {
+        lijpeg::Scale scale;
+        u32           width, height;
+        slice<u8>     first_row;
+    };
+    // First rows from libjpeg-turbo 3.1.4.1 using JDCT_ISLOW.
+    const Case cases[] {
+        { lijpeg::Scale::Half,
+          u32(12),
+          u32(9),
+          "\x18\x3f\x86\xd5\x61\xb6\x9c\x7a\x5d\x6f\x57\x85"_bytes },
+        { lijpeg::Scale::Quarter, u32(6), u32(5), "\x4b\x8f\x94\x8d\x65\x86"_bytes },
+        { lijpeg::Scale::Eighth, u32(3), u32(3), "\x88\x9a\x7b"_bytes },
+    };
+    usize previous_samples = usize::MAX;
+    for (const auto& test : cases) {
+        usize position {};
+        auto  opened = stream(bytes, position, usize(1), { .max_output_bytes = usize() });
+        ASSERT_TRUE(opened.is_ok());
+        auto       decoder      = opened.unwrap();
+        const auto after_header = position;
+        ASSERT_TRUE(decoder.set_scale(test.scale).is_ok());
+        EXPECT_EQ(position, after_header);
+        EXPECT_EQ(decoder.info().width, u32(23));
+        EXPECT_EQ(decoder.info().height, u32(17));
+        const auto info = decoder.output_info();
+        ASSERT_EQ(info.width, test.width);
+        ASSERT_EQ(info.height, test.height);
+        auto output =
+            licolor::PixelBuffer::make(info.width, u32(1), info.pixel_format(), usize(12));
+        ASSERT_TRUE(output.is_ok());
+        auto row = output.unwrap();
+        ASSERT_TRUE(decoder.read_row(row.view_mut().bytes).is_ok());
+        for (usize x {}; x < test.first_row.len(); ++x) {
+            const auto error =
+                int(row.bytes()[x].to_primitive()) - int(test.first_row[x].to_primitive());
+            EXPECT_GE(error, -1);
+            EXPECT_LE(error, 1);
+        }
+        const auto samples = decoder.buffer_usage().sample_bytes;
+        EXPECT_LT(samples, previous_samples);
+        previous_samples = samples;
+        auto late        = decoder.set_scale(lijpeg::Scale::Full);
+        ASSERT_TRUE(late.is_err());
+        EXPECT_TRUE(late.unwrap_err().is_InvalidState());
+        for (u32 y(1); y < info.height; ++y)
+            ASSERT_TRUE(decoder.read_row(row.view_mut().bytes).is_ok());
+        EXPECT_TRUE(decoder.read_row(row.view_mut().bytes).unwrap_err().is_InvalidState());
+        EXPECT_TRUE(decoder.finish().is_ok());
         EXPECT_EQ(position, bytes.len());
     }
 }
@@ -127,7 +185,9 @@ TEST(JpegStream, FinishDetectsRestartEoiAndReadFailures) {
     position       = usize();
     auto truncated = stream(bytes.subslice(usize(), bytes.len() - usize(2)), position, usize(2));
     ASSERT_TRUE(truncated.is_ok());
-    auto no_eoi = truncated.unwrap().finish();
+    auto scaled = truncated.unwrap();
+    ASSERT_TRUE(scaled.set_scale(lijpeg::Scale::Quarter).is_ok());
+    auto no_eoi = scaled.finish();
     ASSERT_TRUE(no_eoi.is_err());
     EXPECT_TRUE(no_eoi.unwrap_err().is_UnexpectedEof());
 
