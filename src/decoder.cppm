@@ -26,5 +26,6 @@ public:
     auto        decode() && -> JpegResult<Image>;
 };
 
+auto matches_signature(slice<u8> prefix) noexcept -> bool;
 auto decode(slice<u8> input, DecodeLimits limits = {}) -> JpegResult<Image>;
 } // namespace lijpeg

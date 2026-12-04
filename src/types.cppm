@@ -54,6 +54,13 @@ struct Header {
     ColorModel color = ColorModel::Grayscale;
     // Adobe APP14 signals inverted values in the decoded CMYK output.
     bool cmyk_inverted = false;
+
+    auto pixel_format() const noexcept -> licolor::PixelFormat {
+        if (color == ColorModel::Grayscale) return licolor::PixelFormat::Gray8;
+        if (color == ColorModel::Cmyk || color == ColorModel::Ycck)
+            return licolor::PixelFormat::Cmyk8;
+        return licolor::PixelFormat::Rgb8;
+    }
 };
 
 struct Image {

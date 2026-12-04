@@ -359,10 +359,14 @@ auto Decoder::operator=(Decoder&& other) noexcept -> Decoder& {
     return *this;
 }
 
+auto matches_signature(slice<u8> prefix) noexcept -> bool {
+    return prefix.len() >= usize(2) && be16(prefix, usize()) == 0xffd8;
+}
+
 auto Decoder::open(slice<u8> input, DecodeLimits limits) -> JpegResult<Decoder> {
     if (input.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
     if (input.len() < usize(2)) return Err(Error::UnexpectedEof());
-    if (be16(input, usize()) != 0xffd8) return Err(Error::InvalidData());
+    if (! matches_signature(input)) return Err(Error::InvalidData());
     Decoder decoder(input, limits);
     decoder.state_.position = usize(2);
     auto headers            = read_until_scan(decoder.state_, input);

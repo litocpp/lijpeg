@@ -135,14 +135,11 @@ auto map_pixel_error(licolor::PixelError error) -> Error {
 } // namespace
 
 auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBuffer> {
-    const auto color  = frame.header.color;
-    const auto gray   = color == ColorModel::Grayscale;
-    const auto ycck   = color == ColorModel::Ycck;
-    auto       format = licolor::PixelFormat::Rgb8;
-    if (gray) format = licolor::PixelFormat::Gray8;
-    if (color == ColorModel::Cmyk || ycck) format = licolor::PixelFormat::Cmyk8;
-    auto allocated =
-        licolor::PixelBuffer::make(frame.header.width, frame.header.height, format, max_output);
+    const auto color     = frame.header.color;
+    const auto gray      = color == ColorModel::Grayscale;
+    const auto ycck      = color == ColorModel::Ycck;
+    auto       allocated = licolor::PixelBuffer::make(
+        frame.header.width, frame.header.height, frame.header.pixel_format(), max_output);
     if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
     auto       pixels      = allocated.unwrap();
     auto*      destination = pixels.bytes_mut().as_raw_ptr();
