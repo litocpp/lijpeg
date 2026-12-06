@@ -14,6 +14,12 @@ auto preferred_buffer_size(usize budget) noexcept -> usize {
 }
 } // namespace
 
+auto Input::set_buffer_limit(usize limit) noexcept -> JpegResult<empty> {
+    if (buffer_bytes() > limit) return Err(Error::LimitExceeded().at(position_));
+    buffer_limit_ = rstd::min(limit, input_limit_);
+    return Ok(empty {});
+}
+
 auto Input::available(usize count, bool read_ahead) -> JpegResult<slice<u8>> {
     if (count == usize()) return Ok(slice<u8> {});
     if (reader_.is_none()) {
@@ -95,6 +101,27 @@ auto Input::discard(usize count) -> JpegResult<empty> {
         count -= amount;
     }
     return Ok(empty {});
+}
+
+auto Input::require_eof() -> JpegResult<empty> {
+    if (reader_.is_none()) {
+        if (position_ != bytes_.len()) return Err(Error::InvalidData().at(position_));
+        return Ok(empty {});
+    }
+    if (begin_ != end_) return Err(Error::InvalidData().at(position_));
+    if (eof_) return Ok(empty {});
+    array<u8, 1> probe {};
+    for (;;) {
+        auto read = (*reader_)->read(probe.as_mut_slice());
+        if (read.is_ok()) {
+            if (read.unwrap() != usize()) return Err(Error::InvalidData().at(position_));
+            eof_ = true;
+            return Ok(empty {});
+        }
+        auto error = read.unwrap_err();
+        if (error.kind() == rstd::io::ErrorKind { rstd::io::ErrorKind::Interrupted }) continue;
+        return Err(Error::Io(rstd::move(error)).at(position_));
+    }
 }
 
 auto next_marker(Input& input) -> JpegResult<unsigned> {

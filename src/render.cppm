@@ -39,5 +39,6 @@ public:
     void render_row(const Frame& frame, usize y, mut_ref<u8[]> output) const noexcept;
 };
 
-auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBuffer>;
+auto render(const Frame& frame, usize max_output, usize max_working_bytes)
+    -> JpegResult<licolor::PixelBuffer>;
 } // namespace lijpeg

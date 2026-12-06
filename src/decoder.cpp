@@ -34,6 +34,7 @@ enum Marker : unsigned
     Dhp            = 0xde,
     Exp            = 0xdf,
     App0           = 0xe0,
+    App2           = 0xe2,
     App14          = 0xee,
     App15          = 0xef,
     Com            = 0xfe
@@ -43,6 +44,7 @@ struct Segment {
     unsigned  marker;
     slice<u8> payload;
     usize     offset;
+    bool      has_icc_profile = false;
 };
 
 auto value(slice<u8> bytes, usize index) noexcept -> unsigned {
@@ -78,9 +80,17 @@ auto next_segment(Input& input) -> JpegResult<Segment> {
     if (length < usize(2)) return Err(Error::InvalidData().at(start));
     auto count = length - usize(2);
     if (marker == Com || (marker > App0 && marker <= App15 && marker != App14)) {
+        bool       has_icc_profile = false;
+        const auto icc_signature   = "ICC_PROFILE"_bytes;
+        if (marker == App2 && count >= icc_signature.len()) {
+            auto prefix = input.take(icc_signature.len());
+            if (prefix.is_err()) return Err(segment_error(prefix.unwrap_err(), start));
+            has_icc_profile = prefix.unwrap() == icc_signature;
+            count -= icc_signature.len();
+        }
         auto discarded = input.discard(count);
         if (discarded.is_err()) return Err(segment_error(discarded.unwrap_err(), start));
-        return Ok(Segment { marker, {}, start });
+        return Ok(Segment { marker, {}, start, has_icc_profile });
     }
     auto payload = input.take(count);
     if (payload.is_err()) return Err(segment_error(payload.unwrap_err(), start));
@@ -235,6 +245,7 @@ auto parse_scan(State& state, Segment segment) -> JpegResult<empty> {
 
 void parse_application(State& state, Segment segment) {
     if (state.saw_scan) return;
+    state.frame.header.has_icc_profile |= segment.has_icc_profile;
     if (segment.marker == App0 && starts_with(segment.payload, "JFIF\0"_bytes)) state.jfif = true;
     if (segment.marker == App14 && segment.payload.len() >= usize(12) &&
         starts_with(segment.payload, "Adobe"_bytes))
@@ -348,6 +359,13 @@ auto read_header(State& state, Input& input) -> JpegResult<empty> {
     return Ok(empty {});
 }
 
+auto coefficient_bytes(const Frame& frame) noexcept -> usize {
+    usize bytes {};
+    for (unsigned c = 0; c < frame.count; ++c)
+        bytes += frame.components[usize(c)].blocks.capacity() * usize(sizeof(Block));
+    return bytes;
+}
+
 auto latch_quantization(State& state) -> JpegResult<empty> {
     for (unsigned i = 0; i < state.scan.count; ++i) {
         auto& component = state.frame.components[usize(state.scan.components[usize(i)].index)];
@@ -398,10 +416,18 @@ auto Decoder::decode() && -> JpegResult<Image> {
     return decode_frame(state_, bytes, limits_);
 }
 
-auto decode_frame(State& state, Input& input, DecodeLimits limits) -> JpegResult<Image> {
-    auto& frame     = state.frame;
-    auto  allocated = allocate_coefficients(frame, limits.max_coefficient_bytes);
+auto decode_frame(State& state, Input& input, DecodeLimits limits, Option<usize> max_working_bytes)
+    -> JpegResult<Image> {
+    auto&      frame          = state.frame;
+    const auto working_budget = max_working_bytes.unwrap_or(usize::MAX);
+    auto       allocated      = allocate_coefficients(
+        frame, rstd::min(limits.max_coefficient_bytes, working_budget - input.buffer_bytes()));
     if (allocated.is_err()) return Err(allocated.unwrap_err());
+    const auto after_coefficients = working_budget - coefficient_bytes(frame);
+    if (max_working_bytes.is_some()) {
+        auto input_limit = input.set_buffer_limit(after_coefficients);
+        if (input_limit.is_err()) return Err(input_limit.unwrap_err());
+    }
     for (;;) {
         auto quantization = latch_quantization(state);
         if (quantization.is_err()) return Err(quantization.unwrap_err());
@@ -411,10 +437,16 @@ auto decode_frame(State& state, Input& input, DecodeLimits limits) -> JpegResult
         if (next.is_err()) return Err(next.unwrap_err());
         if (! next.unwrap()) break;
     }
+    if (limits.require_eof) {
+        auto end = input.require_eof();
+        if (end.is_err()) return Err(end.unwrap_err());
+    }
     for (unsigned i = 0; i < frame.count; ++i)
         if (frame.components[usize(i)].progression[usize()] < 0)
             return Err(Error::InvalidData().at(state.position));
-    auto pixels = render(frame, limits.max_output_bytes);
+    const auto render_budget =
+        max_working_bytes.is_some() ? after_coefficients - input.buffer_bytes() : usize::MAX;
+    auto pixels = render(frame, limits.max_output_bytes, render_budget);
     if (pixels.is_err()) return Err(pixels.unwrap_err());
     return Ok(Image { frame.header, pixels.unwrap() });
 }

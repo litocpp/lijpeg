@@ -12,5 +12,9 @@ auto read_until_scan(State& state, Input& input) -> JpegResult<bool>;
 auto latch_quantization(State& state) -> JpegResult<empty>;
 auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage = false)
     -> JpegResult<empty>;
-auto decode_frame(State& state, Input& input, DecodeLimits limits) -> JpegResult<Image>;
+auto coefficient_bytes(const Frame& frame) noexcept -> usize;
+auto decode_frame(State&        state,
+                  Input&        input,
+                  DecodeLimits  limits,
+                  Option<usize> max_working_bytes = {}) -> JpegResult<Image>;
 } // namespace lijpeg

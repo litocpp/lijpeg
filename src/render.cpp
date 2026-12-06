@@ -305,11 +305,15 @@ void BandRenderer::render_row(const Frame& frame, usize y, mut_ref<u8[]> output)
     write_color_row(frame, samples_, width_, y.to_primitive(), output, row_at, scaled_);
 }
 
-auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBuffer> {
-    auto allocated = licolor::PixelBuffer::make(
-        frame.header.width, frame.header.height, frame.header.pixel_format(), max_output);
+auto render(const Frame& frame, usize max_output, usize max_working_bytes)
+    -> JpegResult<licolor::PixelBuffer> {
+    auto allocated = licolor::PixelBuffer::make(frame.header.width,
+                                                frame.header.height,
+                                                frame.header.pixel_format(),
+                                                rstd::min(max_output, max_working_bytes));
     if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
-    auto       pixels = allocated.unwrap();
+    auto pixels = allocated.unwrap();
+    max_working_bytes -= pixels.bytes().len();
     const auto smooth = is_dc_only_progressive(frame);
     if (frame.header.color == ColorModel::Grayscale) {
         const auto& component = frame.components[usize(0)];
@@ -325,11 +329,12 @@ auto render(const Frame& frame, usize max_output) -> JpegResult<licolor::PixelBu
         const auto& component = frame.components[usize(c)];
         samples[usize(c)]     = component_samples(frame, component, 8);
         auto size             = samples[usize(c)].width.checked_mul(samples[usize(c)].height);
-        if (size.is_none()) return Err(Error::LimitExceeded());
+        if (size.is_none() || size.unwrap() > max_working_bytes) return Err(Error::LimitExceeded());
         const auto sample_count = size.unwrap();
         if (planes[usize(c)].try_reserve_exact(sample_count).is_err())
             return Err(Error::Allocation());
         planes[usize(c)].resize(sample_count, u8());
+        max_working_bytes -= sample_count;
         reconstruct<8>(component,
                        samples[usize(c)],
                        planes[usize(c)].deref_mut(),

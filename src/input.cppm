@@ -24,11 +24,13 @@ public:
 
     auto position() const noexcept -> usize { return position_; }
     auto buffer_bytes() const noexcept -> usize { return buffer_.capacity(); }
+    auto set_buffer_limit(usize limit) noexcept -> JpegResult<empty>;
     auto peek(usize ahead = {}) -> JpegResult<u8>;
     void consume(usize count) noexcept;
     // The view is valid until the next read.
     auto take(usize count) -> JpegResult<slice<u8>>;
     auto discard(usize count) -> JpegResult<empty>;
+    auto require_eof() -> JpegResult<empty>;
 };
 
 auto next_marker(Input& input) -> JpegResult<unsigned>;

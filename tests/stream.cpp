@@ -40,11 +40,12 @@ namespace
 auto stream(slice<u8>            bytes,
             usize&               position,
             usize                fragment,
-            lijpeg::DecodeLimits limits = {},
-            usize fail_at               = usize::MAX) -> lijpeg::JpegResult<lijpeg::StreamDecoder> {
+            lijpeg::DecodeLimits limits  = {},
+            usize                fail_at = usize::MAX,
+            usize working_bytes = usize(16 * 1024)) -> lijpeg::JpegResult<lijpeg::StreamDecoder> {
     auto input = Box<dyn<rstd::io::Read>>::make(
         Fragmented { bytes, mut_ref<usize>::from_ref(position), fragment, fail_at });
-    return lijpeg::StreamDecoder::open(rstd::move(input), limits, usize(16 * 1024));
+    return lijpeg::StreamDecoder::open(rstd::move(input), limits, working_bytes);
 }
 } // namespace
 
@@ -201,4 +202,90 @@ TEST(JpegStream, FinishDetectsRestartEoiAndReadFailures) {
     auto error = late.unwrap_err();
     EXPECT_TRUE(error.is_Io());
     EXPECT_EQ(error.offset(), failure);
+}
+
+TEST(JpegStream, ExposesIccMarkerAndChecksExactEoi) {
+    for (auto bytes : { jpeg_fixtures::gray_baseline, jpeg_fixtures::gray_progressive }) {
+        Vec<u8> tagged;
+        // APP2 includes a deliberately large payload to exercise skipping it after the prefix.
+        tagged.extend_from_slice("\xff\xd8\xff\xe2\x20\x02"_bytes);
+        tagged.extend_from_slice("ICC_PROFILE\0"_bytes);
+        tagged.resize(usize(8198), u8());
+        tagged.extend_from_slice(bytes.subslice(usize(2), bytes.len() - usize(2)));
+
+        const lijpeg::DecodeLimits exact { .max_input_bytes = tagged.len(), .require_eof = true };
+        auto                       slice_decoded = lijpeg::decode(tagged.as_slice(), exact);
+        ASSERT_TRUE(slice_decoded.is_ok());
+        EXPECT_TRUE(slice_decoded.unwrap().header.has_icc_profile);
+        usize position {};
+        auto  opened = stream(tagged.as_slice(), position, usize(7), exact);
+        ASSERT_TRUE(opened.is_ok());
+        auto decoder = opened.unwrap();
+        EXPECT_TRUE(decoder.info().has_icc_profile);
+        EXPECT_LE(decoder.buffer_usage().input_bytes, usize(4096));
+        if (decoder.supports_rows()) {
+            ASSERT_TRUE(decoder.finish().is_ok());
+        } else {
+            ASSERT_TRUE(rstd::move(decoder).decode().is_ok());
+        }
+
+        tagged.push(u8(1));
+        const lijpeg::DecodeLimits trailing { .max_input_bytes = tagged.len(),
+                                              .require_eof     = true };
+        EXPECT_TRUE(lijpeg::decode(tagged.as_slice()).is_ok());
+        EXPECT_TRUE(lijpeg::decode(tagged.as_slice(), trailing).unwrap_err().is_InvalidData());
+        position    = usize();
+        auto suffix = stream(tagged.as_slice(), position, usize(1), trailing);
+        ASSERT_TRUE(suffix.is_ok());
+        auto trailing_decoder = suffix.unwrap();
+        if (trailing_decoder.supports_rows()) {
+            EXPECT_TRUE(trailing_decoder.finish().unwrap_err().is_InvalidData());
+        } else {
+            EXPECT_TRUE(rstd::move(trailing_decoder).decode().unwrap_err().is_InvalidData());
+        }
+    }
+}
+
+TEST(JpegStream, ReservationCountsFullDecodeOutputAndCoefficientsTogether) {
+    const auto bytes = jpeg_fixtures::gray_progressive;
+    for (auto shortage : { usize(), usize(1) }) {
+        usize position {};
+        auto  opened = stream(bytes, position, usize(3));
+        ASSERT_TRUE(opened.is_ok());
+        auto       decoder = opened.unwrap();
+        const auto header  = decoder.info();
+        const auto width   = usize(header.width.to_primitive());
+        const auto height  = usize(header.height.to_primitive());
+        const auto blocks  = ((width + usize(7)) / usize(8)) * ((height + usize(7)) / usize(8));
+        const auto needed =
+            decoder.buffer_usage().input_bytes + blocks * usize(64 * 4) + width * height;
+        ASSERT_TRUE(decoder.reserve_working_bytes(usize(16 * 1024) - needed + shortage).is_ok());
+        auto decoded = rstd::move(decoder).decode();
+        if (shortage == usize()) {
+            EXPECT_TRUE(decoded.is_ok());
+        } else {
+            ASSERT_TRUE(decoded.is_err());
+            EXPECT_TRUE(decoded.unwrap_err().is_LimitExceeded());
+        }
+    }
+}
+
+TEST(JpegStream, WorkingLimitCanIncludeDecoderState) {
+    const auto bytes = jpeg_fixtures::gray_baseline;
+    usize      position {};
+    auto       uncharged = stream(bytes, position, usize(1), {}, usize::MAX, usize(1024));
+    ASSERT_TRUE(uncharged.is_ok());
+
+    position = usize();
+    const lijpeg::DecodeLimits limits { .account_fixed_working_bytes = true };
+    auto too_small = stream(bytes, position, usize(1), limits, usize::MAX, usize(1024));
+    ASSERT_TRUE(too_small.is_err());
+    EXPECT_TRUE(too_small.unwrap_err().is_LimitExceeded());
+    EXPECT_EQ(position, usize());
+
+    auto charged = stream(bytes, position, usize(1), limits, usize::MAX, usize(256 * 1024));
+    ASSERT_TRUE(charged.is_ok());
+    auto decoder = charged.unwrap();
+    ASSERT_TRUE(decoder.reserve_working_bytes(usize(1024)).is_ok());
+    EXPECT_TRUE(decoder.finish().is_ok());
 }

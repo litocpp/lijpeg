@@ -35,6 +35,7 @@ public:
 
     // Takes ownership of the reader and parses through the first scan header.
     // The working limit covers retained input and row buffers. max_output_bytes limits decode().
+    // account_fixed_working_bytes also charges the decoder state allocation.
     static auto open(Box<dyn<rstd::io::Read>> input,
                      DecodeLimits             limits            = {},
                      usize                    max_working_bytes = usize(256 * 1024 * 1024))
@@ -48,6 +49,8 @@ public:
     auto output_info() const noexcept -> Header;
     // Byte capacities currently retained by this row session, excluding caller output.
     auto buffer_usage() const noexcept -> BufferUsage;
+    // Deducts caller-owned buffers before reading pixels and applies the remaining limit to full decode.
+    auto reserve_working_bytes(usize bytes) -> JpegResult<empty>;
     auto read_row(mut_ref<u8[]> output) -> JpegResult<empty>;
     // Verifies remaining scan data and markers through EOI in a row session.
     auto finish() -> JpegResult<empty>;

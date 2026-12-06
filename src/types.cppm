@@ -54,7 +54,8 @@ struct Header {
     Mode       mode  = Mode::Baseline;
     ColorModel color = ColorModel::Grayscale;
     // Adobe APP14 signals inverted values in the decoded CMYK output.
-    bool cmyk_inverted = false;
+    bool cmyk_inverted   = false;
+    bool has_icc_profile = false;
 
     auto pixel_format() const noexcept -> licolor::PixelFormat {
         if (color == ColorModel::Grayscale) return licolor::PixelFormat::Gray8;
@@ -73,6 +74,8 @@ struct DecodeLimits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_coefficient_bytes { 256 * 1024 * 1024 };
     usize max_output_bytes { 256 * 1024 * 1024 };
+    bool  require_eof                 = false;
+    bool  account_fixed_working_bytes = false;
 };
 } // namespace lijpeg
 
