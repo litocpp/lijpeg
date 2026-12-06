@@ -7,13 +7,16 @@ using namespace rstd::prelude;
 namespace lijpeg
 {
 using Block                              = array<rstd::int32_t, 64>;
+using rstd::alloc::SharedAllocator;
+template<typename T>
+using DecodeBuffer = ::alloc::vec::Vec<T, SharedAllocator>;
 inline constexpr unsigned max_components = 4;
 
 struct Component {
     unsigned       id {}, h {}, v {}, quant_table {};
     usize          sample_width {}, sample_height {};
     usize          blocks_wide {}, blocks_high {}, block_stride {}, padded_rows {};
-    Vec<Block>     blocks;
+    DecodeBuffer<Block> blocks;
     array<int, 64> progression {};
     array<u16, 64> quantization {};
     bool           quant_set = false;
@@ -24,6 +27,7 @@ struct Frame {
     unsigned                         count {}, max_h {}, max_v {};
     usize                            mcu_cols {}, mcu_rows {};
     array<Component, max_components> components;
+    SharedAllocator working;
 };
 
 struct ScanComponent {

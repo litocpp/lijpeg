@@ -7,8 +7,8 @@ namespace lijpeg
 {
 class Input {
     slice<u8>                        bytes_;
-    Option<Box<dyn<rstd::io::Read>>> reader_;
-    Vec<u8>                          buffer_;
+    Option<Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>> reader_;
+    ::alloc::vec::Vec<u8, rstd::alloc::SharedAllocator> buffer_;
     usize                            position_ {}, begin_ {}, end_ {};
     usize                            input_limit_ {}, buffer_limit_ {};
     bool                             eof_ = false;
@@ -17,8 +17,10 @@ class Input {
 
 public:
     explicit Input(slice<u8> bytes, usize position = {}): bytes_(bytes), position_(position) {}
-    Input(Box<dyn<rstd::io::Read>> reader, usize max_input_bytes, usize max_buffer_bytes)
+    Input(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> reader, usize max_input_bytes, usize max_buffer_bytes,
+          rstd::alloc::SharedAllocator working)
         : reader_(Some(rstd::move(reader))),
+          buffer_(rstd::move(working)),
           input_limit_(max_input_bytes),
           buffer_limit_(rstd::min(max_input_bytes, max_buffer_bytes)) {}
 

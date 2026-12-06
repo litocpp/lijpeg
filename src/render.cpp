@@ -256,6 +256,7 @@ auto BandRenderer::make(const Frame& frame, unsigned block_size, usize max_bytes
         const auto bytes = size.unwrap();
         if (bytes > max_bytes) return Err(Error::LimitExceeded());
         auto& plane = renderer.planes_[usize(c)];
+        plane = DecodeBuffer<u8>(frame.working.clone());
         if (plane.try_reserve_exact(bytes).is_err()) return Err(Error::Allocation());
         plane.resize(bytes, u8());
         max_bytes -= bytes;
@@ -305,12 +306,12 @@ void BandRenderer::render_row(const Frame& frame, usize y, mut_ref<u8[]> output)
     write_color_row(frame, samples_, width_, y.to_primitive(), output, row_at, scaled_);
 }
 
-auto render(const Frame& frame, usize max_output, usize max_working_bytes)
+auto render(const Frame& frame, usize max_output, usize max_working_bytes, SharedAllocator output)
     -> JpegResult<licolor::PixelBuffer> {
     auto allocated = licolor::PixelBuffer::make(frame.header.width,
                                                 frame.header.height,
                                                 frame.header.pixel_format(),
-                                                rstd::min(max_output, max_working_bytes));
+                                                rstd::min(max_output, max_working_bytes), rstd::move(output));
     if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
     auto pixels = allocated.unwrap();
     max_working_bytes -= pixels.bytes().len();
@@ -323,7 +324,7 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes)
         return Ok(rstd::move(pixels));
     }
 
-    array<Vec<u8>, max_components>          planes;
+    array<DecodeBuffer<u8>, max_components> planes;
     array<ComponentSamples, max_components> samples;
     for (unsigned c = 0; c < frame.count; ++c) {
         const auto& component = frame.components[usize(c)];
@@ -331,6 +332,7 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes)
         auto size             = samples[usize(c)].width.checked_mul(samples[usize(c)].height);
         if (size.is_none() || size.unwrap() > max_working_bytes) return Err(Error::LimitExceeded());
         const auto sample_count = size.unwrap();
+        planes[usize(c)] = DecodeBuffer<u8>(frame.working.clone());
         if (planes[usize(c)].try_reserve_exact(sample_count).is_err())
             return Err(Error::Allocation());
         planes[usize(c)].resize(sample_count, u8());

@@ -23,12 +23,15 @@ struct StreamDecoderState {
     bool                 complete            = false;
     bool                 full_working_budget = false;
 
-    StreamDecoderState(Box<dyn<rstd::io::Read>> reader,
+    StreamDecoderState(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> reader,
                        DecodeLimits             limits,
-                       usize                    max_working_bytes)
-        : input(rstd::move(reader), limits.max_input_bytes, max_working_bytes),
+                       usize                    max_working_bytes,
+                       SharedAllocator          working)
+        : input(rstd::move(reader), limits.max_input_bytes, max_working_bytes, working.clone()),
           limits(limits),
-          max_working_bytes(max_working_bytes) {}
+          max_working_bytes(max_working_bytes) {
+        state.frame.working = rstd::move(working);
+    }
 
     auto supports_rows() const noexcept -> bool {
         return state.frame.header.mode == Mode::Baseline && state.scan.count == state.frame.count;
@@ -124,7 +127,7 @@ struct StreamDecoderState {
     }
 };
 
-StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
+StreamDecoder::StreamDecoder(Storage state) noexcept
     : state_(Some(rstd::move(state))) {
 }
 
@@ -138,16 +141,18 @@ auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& 
 
 StreamDecoder::~StreamDecoder() = default;
 
-auto StreamDecoder::open(Box<dyn<rstd::io::Read>> input,
+auto StreamDecoder::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
                          DecodeLimits             limits,
-                         usize                    max_working_bytes) -> JpegResult<StreamDecoder> {
+                         usize                    max_working_bytes,
+                         SharedAllocator          working) -> JpegResult<StreamDecoder> {
     if (limits.account_fixed_working_bytes) {
         const auto state_bytes = usize(sizeof(StreamDecoderState));
         if (state_bytes > max_working_bytes) return Err(Error::LimitExceeded());
         max_working_bytes -= state_bytes;
     }
-    auto allocated =
-        Box<StreamDecoderState>::try_make(rstd::move(input), limits, max_working_bytes);
+    auto control = working.clone();
+    auto allocated = Storage::try_make_in(rstd::move(control), rstd::move(input), limits,
+                                          max_working_bytes, rstd::move(working));
     if (allocated.is_err()) return Err(Error::Allocation());
     auto state  = allocated.unwrap();
     auto header = read_header(state->state, state->input);
@@ -225,13 +230,13 @@ auto StreamDecoder::finish() -> JpegResult<empty> {
     return finished;
 }
 
-auto StreamDecoder::decode() && -> JpegResult<Image> {
+auto StreamDecoder::decode(SharedAllocator output) && -> JpegResult<Image> {
     if (state_.is_none() || (*state_)->failed || (*state_)->complete || (*state_)->scan.is_some())
         return Err(Error::InvalidState());
     if ((*state_)->block_size != 8) return Err(Error::Unsupported());
     auto& state    = **state_;
     state.complete = true;
     auto working = state.full_working_budget ? Some(usize(state.max_working_bytes)) : None<usize>();
-    return decode_frame(state.state, state.input, state.limits, working);
+    return decode_frame(state.state, state.input, state.limits, working, rstd::move(output));
 }
 } // namespace lijpeg

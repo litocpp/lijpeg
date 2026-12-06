@@ -22,7 +22,7 @@ struct ComponentSamples {
 auto scaled_dimension(u32 size, unsigned block_size) noexcept -> u32;
 
 class BandRenderer {
-    array<Vec<u8>, max_components>          planes_;
+    array<DecodeBuffer<u8>, max_components> planes_;
     array<ComponentSamples, max_components> samples_;
     usize                                   rows_per_band_ {};
     usize                                   slots_ {};
@@ -39,6 +39,6 @@ public:
     void render_row(const Frame& frame, usize y, mut_ref<u8[]> output) const noexcept;
 };
 
-auto render(const Frame& frame, usize max_output, usize max_working_bytes)
+auto render(const Frame& frame, usize max_output, usize max_working_bytes, SharedAllocator output)
     -> JpegResult<licolor::PixelBuffer>;
 } // namespace lijpeg

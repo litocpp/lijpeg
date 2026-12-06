@@ -25,10 +25,22 @@ enum class Scale
 };
 
 class StreamDecoder {
-    Option<Box<StreamDecoderState>> state_;
-    explicit StreamDecoder(Box<StreamDecoderState> state) noexcept;
+    using Storage = Box<StreamDecoderState, rstd::alloc::SharedAllocator>;
+    Option<Storage> state_;
+    explicit StreamDecoder(Storage state) noexcept;
 
 public:
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open(Reader input, DecodeLimits limits = {},
+                     usize max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {}) -> JpegResult<StreamDecoder> {
+        using ReadBox = Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>;
+        auto owned = ReadBox::try_make_in(working.clone(), rstd::move(input));
+        if (owned.is_err()) return Err(Error::Allocation());
+        return open(owned.unwrap(), limits, max_working_bytes, rstd::move(working));
+    }
+
     StreamDecoder(StreamDecoder&& other) noexcept;
     auto operator=(StreamDecoder&& other) noexcept -> StreamDecoder&;
     ~StreamDecoder();
@@ -36,9 +48,10 @@ public:
     // Takes ownership of the reader and parses through the first scan header.
     // The working limit covers retained input and row buffers. max_output_bytes limits decode().
     // account_fixed_working_bytes also charges the decoder state allocation.
-    static auto open(Box<dyn<rstd::io::Read>> input,
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
                      DecodeLimits             limits            = {},
-                     usize                    max_working_bytes = usize(256 * 1024 * 1024))
+                     usize                    max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {})
         -> JpegResult<StreamDecoder>;
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;
@@ -55,6 +68,6 @@ public:
     // Verifies remaining scan data and markers through EOI in a row session.
     auto finish() -> JpegResult<empty>;
     // Uses full-frame coefficient reconstruction with Scale::Full before reading rows.
-    auto decode() && -> JpegResult<Image>;
+    auto decode(rstd::alloc::SharedAllocator output = {}) && -> JpegResult<Image>;
 };
 } // namespace lijpeg

@@ -294,6 +294,7 @@ auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage) -> Jpe
     }
     for (unsigned i = 0; i < frame.count; ++i) {
         auto& component = frame.components[usize(i)];
+        component.blocks = DecodeBuffer<Block>(frame.working.clone());
         auto  count     = blocks(component);
         if (component.blocks.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
         component.blocks.resize(count, Block {});
@@ -416,7 +417,8 @@ auto Decoder::decode() && -> JpegResult<Image> {
     return decode_frame(state_, bytes, limits_);
 }
 
-auto decode_frame(State& state, Input& input, DecodeLimits limits, Option<usize> max_working_bytes)
+auto decode_frame(State& state, Input& input, DecodeLimits limits, Option<usize> max_working_bytes,
+                  SharedAllocator output)
     -> JpegResult<Image> {
     auto&      frame          = state.frame;
     const auto working_budget = max_working_bytes.unwrap_or(usize::MAX);
@@ -446,7 +448,7 @@ auto decode_frame(State& state, Input& input, DecodeLimits limits, Option<usize>
             return Err(Error::InvalidData().at(state.position));
     const auto render_budget =
         max_working_bytes.is_some() ? after_coefficients - input.buffer_bytes() : usize::MAX;
-    auto pixels = render(frame, limits.max_output_bytes, render_budget);
+    auto pixels = render(frame, limits.max_output_bytes, render_budget, rstd::move(output));
     if (pixels.is_err()) return Err(pixels.unwrap_err());
     return Ok(Image { frame.header, pixels.unwrap() });
 }

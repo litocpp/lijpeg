@@ -16,5 +16,6 @@ auto coefficient_bytes(const Frame& frame) noexcept -> usize;
 auto decode_frame(State&        state,
                   Input&        input,
                   DecodeLimits  limits,
-                  Option<usize> max_working_bytes = {}) -> JpegResult<Image>;
+                  Option<usize> max_working_bytes = {}, SharedAllocator output = {})
+    -> JpegResult<Image>;
 } // namespace lijpeg
