@@ -293,9 +293,9 @@ auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage) -> Jpe
         maximum -= count * usize(sizeof(Block));
     }
     for (unsigned i = 0; i < frame.count; ++i) {
-        auto& component = frame.components[usize(i)];
+        auto& component  = frame.components[usize(i)];
         component.blocks = DecodeBuffer<Block>(frame.working.clone());
-        auto  count     = blocks(component);
+        auto count       = blocks(component);
         if (component.blocks.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
         component.blocks.resize(count, Block {});
         for (usize k {}; k < usize(64); ++k) component.progression[k] = -1;
@@ -417,9 +417,11 @@ auto Decoder::decode() && -> JpegResult<Image> {
     return decode_frame(state_, bytes, limits_);
 }
 
-auto decode_frame(State& state, Input& input, DecodeLimits limits, Option<usize> max_working_bytes,
-                  SharedAllocator output)
-    -> JpegResult<Image> {
+auto decode_frame(State&          state,
+                  Input&          input,
+                  DecodeLimits    limits,
+                  Option<usize>   max_working_bytes,
+                  SharedAllocator output) -> JpegResult<Image> {
     auto&      frame          = state.frame;
     const auto working_budget = max_working_bytes.unwrap_or(usize::MAX);
     auto       allocated      = allocate_coefficients(

@@ -24,9 +24,9 @@ struct StreamDecoderState {
     bool                 full_working_budget = false;
 
     StreamDecoderState(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> reader,
-                       DecodeLimits             limits,
-                       usize                    max_working_bytes,
-                       SharedAllocator          working)
+                       DecodeLimits                                           limits,
+                       usize                                                  max_working_bytes,
+                       SharedAllocator                                        working)
         : input(rstd::move(reader), limits.max_input_bytes, max_working_bytes, working.clone()),
           limits(limits),
           max_working_bytes(max_working_bytes) {
@@ -127,8 +127,7 @@ struct StreamDecoderState {
     }
 };
 
-StreamDecoder::StreamDecoder(Storage state) noexcept
-    : state_(Some(rstd::move(state))) {
+StreamDecoder::StreamDecoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
 }
 
 StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept: state_(other.state_.take()) {
@@ -142,17 +141,17 @@ auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& 
 StreamDecoder::~StreamDecoder() = default;
 
 auto StreamDecoder::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
-                         DecodeLimits             limits,
-                         usize                    max_working_bytes,
-                         SharedAllocator          working) -> JpegResult<StreamDecoder> {
+                         DecodeLimits                                           limits,
+                         usize                                                  max_working_bytes,
+                         SharedAllocator working) -> JpegResult<StreamDecoder> {
     if (limits.account_fixed_working_bytes) {
         const auto state_bytes = usize(sizeof(StreamDecoderState));
         if (state_bytes > max_working_bytes) return Err(Error::LimitExceeded());
         max_working_bytes -= state_bytes;
     }
-    auto control = working.clone();
-    auto allocated = Storage::try_make_in(rstd::move(control), rstd::move(input), limits,
-                                          max_working_bytes, rstd::move(working));
+    auto control   = working.clone();
+    auto allocated = Storage::try_make_in(
+        rstd::move(control), rstd::move(input), limits, max_working_bytes, rstd::move(working));
     if (allocated.is_err()) return Err(Error::Allocation());
     auto state  = allocated.unwrap();
     auto header = read_header(state->state, state->input);

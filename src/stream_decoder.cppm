@@ -32,11 +32,12 @@ class StreamDecoder {
 public:
     template<typename Reader>
         requires rstd::Impled<Reader, rstd::io::Read>
-    static auto open(Reader input, DecodeLimits limits = {},
-                     usize max_working_bytes = usize(256 * 1024 * 1024),
+    static auto open(Reader                       input,
+                     DecodeLimits                 limits            = {},
+                     usize                        max_working_bytes = usize(256 * 1024 * 1024),
                      rstd::alloc::SharedAllocator working = {}) -> JpegResult<StreamDecoder> {
         using ReadBox = Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>;
-        auto owned = ReadBox::try_make_in(working.clone(), rstd::move(input));
+        auto owned    = ReadBox::try_make_in(working.clone(), rstd::move(input));
         if (owned.is_err()) return Err(Error::Allocation());
         return open(owned.unwrap(), limits, max_working_bytes, rstd::move(working));
     }
@@ -49,13 +50,12 @@ public:
     // The working limit covers retained input and row buffers. max_output_bytes limits decode().
     // account_fixed_working_bytes also charges the decoder state allocation.
     static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
-                     DecodeLimits             limits            = {},
-                     usize                    max_working_bytes = usize(256 * 1024 * 1024),
-                     rstd::alloc::SharedAllocator working = {})
-        -> JpegResult<StreamDecoder>;
-    auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
-    auto info() const&& -> const Header& = delete;
-    auto supports_rows() const noexcept -> bool;
+                     DecodeLimits                                           limits = {},
+                     usize                        max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {}) -> JpegResult<StreamDecoder>;
+    auto        info() const& noexcept [[clang::lifetimebound]] -> const Header&;
+    auto        info() const&& -> const Header& = delete;
+    auto        supports_rows() const noexcept -> bool;
     // Configures single-scan baseline row output before decoding starts.
     auto set_scale(Scale scale) -> JpegResult<empty>;
     // Scaled row dimensions round up. info() retains the encoded dimensions.

@@ -13,9 +13,9 @@ auto latch_quantization(State& state) -> JpegResult<empty>;
 auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage = false)
     -> JpegResult<empty>;
 auto coefficient_bytes(const Frame& frame) noexcept -> usize;
-auto decode_frame(State&        state,
-                  Input&        input,
-                  DecodeLimits  limits,
-                  Option<usize> max_working_bytes = {}, SharedAllocator output = {})
-    -> JpegResult<Image>;
+auto decode_frame(State&          state,
+                  Input&          input,
+                  DecodeLimits    limits,
+                  Option<usize>   max_working_bytes = {},
+                  SharedAllocator output            = {}) -> JpegResult<Image>;
 } // namespace lijpeg

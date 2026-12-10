@@ -256,7 +256,7 @@ auto BandRenderer::make(const Frame& frame, unsigned block_size, usize max_bytes
         const auto bytes = size.unwrap();
         if (bytes > max_bytes) return Err(Error::LimitExceeded());
         auto& plane = renderer.planes_[usize(c)];
-        plane = DecodeBuffer<u8>(frame.working.clone());
+        plane       = DecodeBuffer<u8>(frame.working.clone());
         if (plane.try_reserve_exact(bytes).is_err()) return Err(Error::Allocation());
         plane.resize(bytes, u8());
         max_bytes -= bytes;
@@ -311,7 +311,8 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes, Share
     auto allocated = licolor::PixelBuffer::make(frame.header.width,
                                                 frame.header.height,
                                                 frame.header.pixel_format(),
-                                                rstd::min(max_output, max_working_bytes), rstd::move(output));
+                                                rstd::min(max_output, max_working_bytes),
+                                                rstd::move(output));
     if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
     auto pixels = allocated.unwrap();
     max_working_bytes -= pixels.bytes().len();
@@ -332,7 +333,7 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes, Share
         auto size             = samples[usize(c)].width.checked_mul(samples[usize(c)].height);
         if (size.is_none() || size.unwrap() > max_working_bytes) return Err(Error::LimitExceeded());
         const auto sample_count = size.unwrap();
-        planes[usize(c)] = DecodeBuffer<u8>(frame.working.clone());
+        planes[usize(c)]        = DecodeBuffer<u8>(frame.working.clone());
         if (planes[usize(c)].try_reserve_exact(sample_count).is_err())
             return Err(Error::Allocation());
         planes[usize(c)].resize(sample_count, u8());
