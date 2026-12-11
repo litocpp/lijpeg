@@ -360,6 +360,48 @@ TEST(Jpeg, HorizontalChromaAcrossOutputBatches) {
     }
 }
 
+TEST(Jpeg, FullSize420ChromaAcrossVectorGroups) {
+    for (unsigned width : { 67u, 68u }) {
+        auto jpeg = copy_bytes("\xff\xd8"_bytes);
+        append_quantizer(jpeg, 8);
+        auto frame =
+            copy_bytes("\x08\x00\x13\x00\x44\x03\x01\x22\x00\x02\x11\x00\x03\x11\x00"_bytes);
+        frame[usize(4)] = u8(width);
+        append_segment(jpeg, 0xc0, frame.as_slice());
+        append_table(jpeg,
+                     0x00,
+                     "\x00\x00\x00\x0c"_bytes,
+                     "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b"_bytes);
+        append_table(jpeg, 0x10, "\x01"_bytes, "\x00"_bytes);
+        append_segment(jpeg, 0xda, "\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00"_bytes);
+        jpeg.extend_from_slice("\x73\xa5\x99\x38\xb3\x33\x45\xc1\x04\xb3\x27\x16\x62\x88\x04\x12"
+                               "\xcc\x9c\x59\x8a\x20\x10\x4b\x32\x71\x66\x6d\x4f\x5c\x82\x59\x93"
+                               "\x90\x9e\x28\x80\x6e\x4b\x32\x71\x66\x52\x91\x88\x25\x99\x38\xb3"
+                               "\x14\x40\x20\x96\x64\xe2\xcc\x51\x00\x82\x84\xf2\x71\x66\x6d\x4e"
+                               "\x4c\x82\x59\x93\x8b\x31\x44\x07"_bytes);
+        append_end(jpeg);
+
+        auto decoded = lijpeg::decode(jpeg.as_slice());
+        ASSERT_TRUE(decoded.is_ok());
+        auto       image = decoded.unwrap();
+        const auto view  = image.pixels.view();
+        const auto above = view.row(u32(15)).unwrap();
+        const auto below = view.row(u32(16)).unwrap();
+        const auto edge  = usize((width - 63) * 3);
+        // Reference RGB samples on either side of both a vector and an MCU boundary.
+        EXPECT_EQ(above.subslice(usize(31 * 3), usize(12)),
+                  "\x8c\x77\x4a\x93\x8f\x5f\x8e\x92\x5f\x8e\x92\x5f"_bytes);
+        EXPECT_EQ(below.subslice(usize(31 * 3), usize(12)),
+                  "\xc3\x87\x87\xcc\x9f\x9c\xc7\xa1\x9e\xc7\xa1\x9e"_bytes);
+        EXPECT_EQ(above.subslice(usize(63 * 3), edge),
+                  ("\xf8\xa0\xf7\xff\xb8\xff\xfb\xba\xff\xfb\xba\xff\xfb\xba\xff"_bytes)
+                      .subslice(usize(), edge));
+        EXPECT_EQ(below.subslice(usize(63 * 3), edge),
+                  ("\x00\x32\x72\x00\x4a\x87\x00\x4c\x88\x00\x4c\x88\x00\x4c\x88"_bytes)
+                      .subslice(usize(), edge));
+    }
+}
+
 TEST(Jpeg, RejectsInvalidHuffmanAndProgressiveHeaders) {
     auto data   = copy_bytes(jpeg_fixtures::ycbcr420_restart);
     auto marker = header_marker(data.as_slice(), u8(0xc4));
