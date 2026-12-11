@@ -1,3 +1,5 @@
+module;
+#include <rstd/enum.hpp>
 export module lijpeg:state;
 import :types;
 import :entropy_tables;
@@ -13,15 +15,37 @@ template<typename T>
 using DecodeBuffer                       = ::alloc::vec::Vec<T, SharedAllocator>;
 inline constexpr unsigned max_components = 4;
 
+struct DcOnlyComponents {
+    unsigned mask {};
+
+    constexpr void add(unsigned component) noexcept { mask |= 1u << component; }
+    constexpr auto contains(unsigned component) const noexcept -> bool {
+        return (mask & (1u << component)) != 0;
+    }
+};
+
+class Coefficients {
+    RSTD_ENUM_DEFAULT(Coefficients,
+                      (Blocks),
+                      (Blocks, (DecodeBuffer<Block> values;)),
+                      (Dc, (DecodeBuffer<rstd::int32_t> values;)))
+
+public:
+    auto bytes() const noexcept -> usize {
+        if (is_Dc()) return as_Dc().values.capacity() * usize(sizeof(rstd::int32_t));
+        return as_Blocks().values.capacity() * usize(sizeof(Block));
+    }
+};
+
 struct Component {
-    unsigned            id {}, h {}, v {}, quant_table {};
-    usize               sample_width {}, sample_height {};
-    usize               blocks_wide {}, blocks_high {}, block_stride {}, padded_rows {};
-    DecodeBuffer<Block> blocks;
-    usize               ac_mask_offset {};
-    array<int, 64>      progression {};
-    array<u16, 64>      quantization {};
-    bool                quant_set = false;
+    unsigned       id {}, h {}, v {}, quant_table {};
+    usize          sample_width {}, sample_height {};
+    usize          blocks_wide {}, blocks_high {}, block_stride {}, padded_rows {};
+    Coefficients   coefficients;
+    usize          ac_mask_offset {};
+    array<int, 64> progression {};
+    array<u16, 64> quantization {};
+    bool           quant_set = false;
 };
 
 struct Frame {

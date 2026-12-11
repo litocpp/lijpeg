@@ -272,9 +272,9 @@ auto EntropyReader::finish() -> bool {
     return discard_padding() && peek(usize(), value) && value == 0xff;
 }
 
-template<typename Table>
+template<typename Coefficient, typename Table>
 [[gnu::always_inline]]
-auto ScanReader::read_sequential_block(Block&              block,
+auto ScanReader::read_sequential_block(Coefficient&        block,
                                        const HuffmanTable& dc_table,
                                        const Table&        ac_table,
                                        rstd::int32_t&      predictor) -> bool {
@@ -283,7 +283,11 @@ auto ScanReader::read_sequential_block(Block&              block,
     if (! input_.symbol(dc_table, length) || length > 11 || ! input_.magnitude(length, value) ||
         ! assign_coefficient(predictor, rstd::int64_t(predictor) + value))
         return false;
-    block[usize()] = predictor;
+    constexpr bool keep_ac = rstd::mtp::same_as<Coefficient, Block>;
+    if constexpr (keep_ac)
+        block[usize()] = predictor;
+    else
+        block = predictor;
 
     for (unsigned index = 1; index < 64;) {
         unsigned symbol;
@@ -297,15 +301,20 @@ auto ScanReader::read_sequential_block(Block&              block,
         } else {
             if (length > 10 || zeros > 63 - index) return false;
             index += zeros;
-            if (! input_.magnitude(length, value)) return false;
-            block[usize(zigzag[usize(index)])] = value;
+            if constexpr (keep_ac) {
+                if (! input_.magnitude(length, value)) return false;
+                block[usize(zigzag[usize(index)])] = value;
+            } else {
+                unsigned ignored;
+                if (! input_.bits(length, ignored)) return false;
+            }
             ++index;
         }
     }
     return true;
 }
 
-template<bool Direct>
+template<bool Direct, bool DcOnly>
 auto ScanReader::read_sequential_mcu(usize x, usize y) -> bool {
     const auto count = state_->scan.count;
     for (unsigned index = 0; index < count; ++index) {
@@ -324,15 +333,33 @@ auto ScanReader::read_sequential_mcu(usize x, usize y) -> bool {
                 return (ac_table);
         };
         const auto& selected_ac = ac();
-        for (usize row {}; row < v; ++row) {
-            const auto first = top + row * component.block_stride;
-            if (first > component.blocks.len() || h > component.blocks.len() - first) return false;
-            for (usize column {}; column < h; ++column) {
-                auto& block = component.blocks[first + column];
-                if (row_storage_) block = Block {};
-                if (! read_sequential_block(block, dc_table, selected_ac, predictor)) return false;
+        const auto  decode_blocks =
+            [&]<typename Coefficient>(DecodeBuffer<Coefficient>& blocks) -> bool {
+            for (usize row {}; row < v; ++row) {
+                const auto first = top + row * component.block_stride;
+                if (first > blocks.len() || h > blocks.len() - first) return false;
+                for (usize column {}; column < h; ++column) {
+                    auto& block = blocks[first + column];
+                    if constexpr (rstd::mtp::same_as<Coefficient, Block>) {
+                        if (row_storage_) block = Block {};
+                    }
+                    if (! read_sequential_block(block, dc_table, selected_ac, predictor))
+                        return false;
+                }
+            }
+            return true;
+        };
+        if constexpr (DcOnly) {
+            if (component.coefficients.is_Dc()) {
+                [[clang::always_inline]]
+                if (! decode_blocks(component.coefficients.as_Dc().values))
+                    return false;
+                continue;
             }
         }
+        [[clang::always_inline]]
+        if (! decode_blocks(component.coefficients.as_Blocks().values))
+            return false;
     }
     return true;
 }
@@ -501,9 +528,10 @@ auto ScanReader::ac_refine(Block&              block,
 
 auto ScanReader::read_dc_block(Component& component, const ScanComponent& entry, usize x, usize y)
     -> bool {
-    auto index = y * component.block_stride + x;
-    if (index >= component.blocks.len()) return false;
-    return dc(component.blocks[index], entry);
+    auto&      blocks = component.coefficients.as_Blocks().values;
+    const auto index  = y * component.block_stride + x;
+    if (index >= blocks.len()) return false;
+    return dc(blocks[index], entry);
 }
 
 auto ScanReader::read_dc_mcu(usize x, usize y) -> bool {
@@ -527,13 +555,14 @@ auto ScanReader::read_dc_mcu(usize x, usize y) -> bool {
     return true;
 }
 
-ScanReader::ScanReader(State& state, Input& input, bool row_storage)
+ScanReader::ScanReader(State& state, Input& input, bool row_storage, bool dc_only)
     : state_(mut_ref<State>::from_ref(state)),
       input_(input),
       columns_(state.frame.mcu_cols),
       rows_(state.frame.mcu_rows),
       interval_remaining_(state.restart_interval),
-      row_storage_(row_storage) {
+      row_storage_(row_storage),
+      dc_only_(dc_only) {
     if (state.scan.count == 1) {
         const auto& component =
             state.frame.components[usize(state.scan.components[usize(0)].index)];
@@ -563,7 +592,11 @@ auto ScanReader::open(State& state, Input& input, bool row_storage) -> JpegResul
     if (row_storage && ! supports_rows(state))
         return Err(Error::Unsupported().at(input.position()));
     if (! prepare_scan(state)) return Err(Error::InvalidData().at(input.position()));
-    return Ok(ScanReader(state, input, row_storage));
+    bool dc_only = false;
+    if (row_storage)
+        for (unsigned i = 0; i < state.frame.count; ++i)
+            dc_only |= state.frame.components[usize(i)].coefficients.is_Dc();
+    return Ok(ScanReader(state, input, row_storage, dc_only));
 }
 
 auto ScanReader::read_row() -> JpegResult<empty> {
@@ -591,6 +624,15 @@ auto ScanReader::read_row() -> JpegResult<empty> {
         return Ok(empty {});
     };
     if (state_->frame.header.mode != Mode::Progressive) {
+        if (dc_only_) {
+            if (ac_prefixes_.is_some())
+                return decode_row([&](usize x, usize row) {
+                    return read_sequential_mcu<true, true>(x, row);
+                });
+            return decode_row([&](usize x, usize row) {
+                return read_sequential_mcu<false, true>(x, row);
+            });
+        }
         if (ac_prefixes_.is_some())
             return decode_row([&](usize x, usize row) {
                 return read_sequential_mcu<true>(x, row);
@@ -616,9 +658,10 @@ auto ScanReader::read_row() -> JpegResult<empty> {
     };
     const auto decode_ac_row = [&]<bool Indexed, bool Refine>() {
         return decode_row([&](usize x, usize row) {
-            const auto index = row * component.block_stride + x;
-            if (index >= component.blocks.len()) return false;
-            auto&  block = component.blocks[index];
+            auto&      blocks = component.coefficients.as_Blocks().values;
+            const auto index  = row * component.block_stride + x;
+            if (index >= blocks.len()) return false;
+            auto&  block = blocks[index];
             AcMask unused {};
             auto&  mask = Indexed ? masks[component.ac_mask_offset + index] : unused;
             if constexpr (Refine)

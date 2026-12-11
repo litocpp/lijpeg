@@ -37,6 +37,10 @@ class BandRenderer {
     bool                                    scaled_ {}, needs_next_band_ {};
 
 public:
+    static auto prepare(const Frame& frame, unsigned block_size) noexcept -> BandRenderer;
+    auto        allocate(const Frame& frame, usize max_bytes) -> JpegResult<empty>;
+    auto        dc_only_components(const Frame& frame) const noexcept -> DcOnlyComponents;
+    auto        has_buffers() const noexcept -> bool { return ! planes_[usize()].is_empty(); }
     static auto make(const Frame& frame, unsigned block_size, usize max_bytes)
         -> JpegResult<BandRenderer>;
     auto required_band(usize row, usize bands) const noexcept -> usize {

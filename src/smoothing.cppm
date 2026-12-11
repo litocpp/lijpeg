@@ -76,7 +76,7 @@ void collect_dc_window(const Component& component,
     const auto edge_y        = mcu_start / sampling * rows_in_group + (block_y - mcu_start);
     const auto edge_height   = mcu_rows * rows_in_group;
     const auto y_bias        = block_y - edge_y;
-    const auto blocks        = component.blocks.as_slice();
+    const auto blocks        = component.coefficients.as_Blocks().values.as_slice();
     for (unsigned y = 0; y < diameter; ++y) {
         const auto row =
             (y_bias + window_coordinate(edge_y, edge_height, y)) * component.block_stride;

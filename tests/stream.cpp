@@ -275,6 +275,45 @@ TEST(JpegStream, ReducedIdctRowsRoundUpAndReusePreparedHeader) {
     }
 }
 
+TEST(JpegStream, EighthScaleChargesOnlyRequiredCoefficients) {
+    struct Case {
+        slice<u8> bytes;
+        usize     coefficients;
+    };
+    const Case cases[] {
+        { jpeg_fixtures::gray_baseline, usize(3 * sizeof(rstd::int32_t)) },
+        { jpeg_fixtures::ycbcr420_restart, usize((8 + 4 * 64) * sizeof(rstd::int32_t)) },
+    };
+    for (const auto& test : cases) {
+        for (const auto shortage : { usize(), usize(1) }) {
+            usize position {};
+            auto  opened = stream(test.bytes,
+                                  position,
+                                  usize(1),
+                                  { .max_coefficient_bytes = test.coefficients - shortage });
+            ASSERT_TRUE(opened.is_ok());
+            auto decoder = opened.unwrap();
+            ASSERT_TRUE(decoder.set_scale(lijpeg::Scale::Eighth).is_ok());
+            const auto info = decoder.output_info();
+            auto       output =
+                licolor::PixelBuffer::make(info.width, u32(1), info.pixel_format(), usize(64));
+            ASSERT_TRUE(output.is_ok());
+            auto row  = output.unwrap();
+            auto read = decoder.read_row(row.view_mut().bytes);
+            if (shortage != usize()) {
+                ASSERT_TRUE(read.is_err());
+                EXPECT_TRUE(read.unwrap_err().is_LimitExceeded());
+                continue;
+            }
+            ASSERT_TRUE(read.is_ok());
+            EXPECT_EQ(decoder.buffer_usage().coefficient_bytes, test.coefficients);
+            ASSERT_TRUE(decoder.finish().is_ok());
+            EXPECT_EQ(decoder.buffer_usage().coefficient_bytes, usize());
+            EXPECT_EQ(position, test.bytes.len());
+        }
+    }
+}
+
 TEST(JpegStream, FinishDetectsRestartEoiAndReadFailures) {
     const auto bytes = jpeg_fixtures::ycbcr420_restart;
     Vec<u8>    damaged;
@@ -325,12 +364,16 @@ TEST(JpegStream, EntropyRefillPreservesScanBoundaryAndOffsets) {
         ASSERT_TRUE(frame.is_err());
         check(frame.unwrap_err());
         for (const auto fragment : { usize(1), usize(4096) }) {
-            usize position {};
-            auto  opened = stream(bytes, position, fragment);
-            ASSERT_TRUE(opened.is_ok());
-            auto finished = opened.unwrap().finish();
-            ASSERT_TRUE(finished.is_err());
-            check(finished.unwrap_err());
+            for (const auto scale : { lijpeg::Scale::Full, lijpeg::Scale::Eighth }) {
+                usize position {};
+                auto  opened = stream(bytes, position, fragment);
+                ASSERT_TRUE(opened.is_ok());
+                auto decoder = opened.unwrap();
+                ASSERT_TRUE(decoder.set_scale(scale).is_ok());
+                auto finished = decoder.finish();
+                ASSERT_TRUE(finished.is_err());
+                check(finished.unwrap_err());
+            }
         }
     };
 

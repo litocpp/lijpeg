@@ -13,24 +13,23 @@ namespace lijpeg
 namespace
 {
 class RowSession {
-    State&               state_;
-    Input&               input_;
-    ScanReader           scan_;
-    Option<BandRenderer> bands_;
-    Option<usize>        working_limit_;
-    usize                output_row_ {};
-    unsigned             block_size_;
+    State&        state_;
+    Input&        input_;
+    ScanReader    scan_;
+    BandRenderer  bands_;
+    Option<usize> working_limit_;
+    usize         output_row_ {};
 
     RowSession(State&        state,
                Input&        input,
                ScanReader    scan,
-               unsigned      block_size,
+               BandRenderer  bands,
                Option<usize> working_limit)
         : state_(state),
           input_(input),
           scan_(rstd::move(scan)),
-          working_limit_(working_limit),
-          block_size_(block_size) {}
+          bands_(rstd::move(bands)),
+          working_limit_(working_limit) {}
 
     auto limit_input(usize retained) -> JpegResult<empty> {
         if (working_limit_.is_none()) return Ok(empty {});
@@ -46,8 +45,11 @@ public:
         auto quantization = latch_quantization(state);
         if (quantization.is_err()) return Err(quantization.unwrap_err());
         const auto remaining = working_limit.unwrap_or(usize::MAX) - input.buffer_bytes();
-        auto       allocated =
-            allocate_coefficients(state.frame, rstd::min(coefficient_limit, remaining), true);
+        auto       bands     = BandRenderer::prepare(state.frame, block_size);
+        auto       allocated = allocate_coefficients(state.frame,
+                                                     rstd::min(coefficient_limit, remaining),
+                                                     true,
+                                                     bands.dc_only_components(state.frame));
         if (allocated.is_err()) {
             auto error = allocated.unwrap_err();
             if (working_limit.is_some()) return Err(rstd::move(error).at(input.position()));
@@ -59,45 +61,42 @@ public:
         }
         auto opened = ScanReader::open(state, input, true);
         if (opened.is_err()) return Err(opened.unwrap_err());
-        return Ok(RowSession(state, input, opened.unwrap(), block_size, working_limit));
+        return Ok(RowSession(state, input, opened.unwrap(), rstd::move(bands), working_limit));
     }
 
     auto output_row() const noexcept -> usize { return output_row_; }
 
-    auto sample_bytes() const noexcept -> usize {
-        return bands_.is_some() ? bands_->buffer_bytes() : usize();
-    }
+    auto sample_bytes() const noexcept -> usize { return bands_.buffer_bytes(); }
 
     auto prepare_output() -> JpegResult<empty> {
-        if (bands_.is_some()) return Ok(empty {});
+        if (bands_.has_buffers()) return Ok(empty {});
         const auto coefficients = coefficient_bytes(state_.frame);
         const auto remaining =
             working_limit_.unwrap_or(usize::MAX) - input_.buffer_bytes() - coefficients;
-        auto allocated = BandRenderer::make(state_.frame, block_size_, remaining);
+        auto allocated = bands_.allocate(state_.frame, remaining);
         if (allocated.is_err()) {
             auto error = allocated.unwrap_err();
             if (working_limit_.is_some()) return Err(rstd::move(error).at(input_.position()));
             return Err(rstd::move(error));
         }
-        bands_ = Some(allocated.unwrap());
-        return limit_input(coefficients + bands_->buffer_bytes());
+        return limit_input(coefficients + bands_.buffer_bytes());
     }
 
     auto read_row(mut_ref<u8[]> output) -> JpegResult<empty> {
-        const auto required = bands_->required_band(output_row_, scan_.rows());
+        const auto required = bands_.required_band(output_row_, scan_.rows());
         while (scan_.rows_read() <= required) {
             const auto band = scan_.rows_read();
             auto       read = scan_.read_row();
             if (read.is_err()) return read;
-            bands_->push(state_.frame, band);
+            bands_.push(state_.frame, band);
         }
-        bands_->render_row(state_.frame, output_row_, output);
+        bands_.render_row(state_.frame, output_row_, output);
         ++output_row_;
         return Ok(empty {});
     }
 
     auto finish(bool require_eof) -> JpegResult<empty> {
-        bands_           = None();
+        bands_           = BandRenderer {};
         auto input_limit = limit_input(coefficient_bytes(state_.frame));
         if (input_limit.is_err()) return input_limit;
         while (scan_.rows_read() < scan_.rows()) {
@@ -107,7 +106,7 @@ public:
         auto done = scan_.finish();
         if (done.is_err()) return done;
         for (unsigned c = 0; c < state_.frame.count; ++c)
-            state_.frame.components[usize(c)].blocks = {};
+            state_.frame.components[usize(c)].coefficients = {};
         input_limit = limit_input(usize());
         if (input_limit.is_err()) return input_limit;
         auto next = read_until_scan(state_, input_);

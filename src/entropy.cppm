@@ -46,14 +46,15 @@ class ScanReader {
     unsigned                             eob_blocks_ = 0, next_restart_ = 0, interval_remaining_;
     Option<array<HuffmanTable::PrefixTable, 4>> ac_prefixes_;
     bool                                        row_storage_, failed_ = false, finished_ = false;
+    bool                                        dc_only_ = false;
 
-    ScanReader(State& state, Input& input, bool row_storage);
-    template<typename Table>
-    auto read_sequential_block(Block&              block,
+    ScanReader(State& state, Input& input, bool row_storage, bool dc_only);
+    template<typename Coefficient, typename Table>
+    auto read_sequential_block(Coefficient&        block,
                                const HuffmanTable& dc_table,
                                const Table&        ac_table,
                                rstd::int32_t&      predictor) -> bool;
-    template<bool Direct>
+    template<bool Direct, bool DcOnly = false>
     auto read_sequential_mcu(usize x, usize y) -> bool;
     auto dc(Block& block, const ScanComponent& entry) -> bool;
     auto eob_run(unsigned length) -> bool;

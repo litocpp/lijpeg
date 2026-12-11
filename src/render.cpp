@@ -515,6 +515,34 @@ auto block_rows_per_band(const Frame& frame, const Component& component) noexcep
     return usize(frame.count == 1 ? 1u : component.v);
 }
 
+template<typename Coefficient>
+void reconstruct_dc_band(const Component&   component,
+                         slice<Coefficient> coefficients,
+                         usize              width,
+                         mut_ref<u8[]>      destination,
+                         usize              first_block_row,
+                         usize              block_rows) noexcept {
+    array<f64, 64> transformed;
+    array<f64, 1>  samples;
+    const auto     quant       = component.quantization[usize()].to_primitive();
+    const auto     block_limit = rstd::min(block_rows, component.blocks_high - first_block_row);
+    for (usize y {}; y < block_limit; ++y) {
+        auto       row   = destination.subslice(y * width, width);
+        const auto input = coefficients.subslice(y * component.block_stride, width);
+        for (usize x {}; x < width; ++x) {
+            const auto dc = [&]() -> rstd::int32_t {
+                if constexpr (rstd::mtp::same_as<Coefficient, Block>)
+                    return input[x][usize()];
+                else
+                    return input[x];
+            }();
+            transformed[usize()] = f64(static_cast<double>(dc) * quant);
+            liffto::inverse_dct_8x8_reduced<1>(transformed, samples);
+            row[x] = to_sample(samples[usize()].to_primitive());
+        }
+    }
+}
+
 auto map_pixel_error(licolor::PixelError error) -> Error {
     switch (error) {
     case licolor::PixelError::LimitExceeded: return Error::LimitExceeded();
@@ -530,8 +558,7 @@ auto scaled_dimension(u32 size, unsigned block_size) noexcept -> u32 {
     return reduced_extent(size, block_size);
 }
 
-auto BandRenderer::make(const Frame& frame, unsigned block_size, usize max_bytes)
-    -> JpegResult<BandRenderer> {
+auto BandRenderer::prepare(const Frame& frame, unsigned block_size) noexcept -> BandRenderer {
     BandRenderer renderer;
     const auto   single_component = frame.count == 1;
     renderer.rows_per_band_       = usize(block_size * (single_component ? 1u : frame.max_v));
@@ -546,21 +573,42 @@ auto BandRenderer::make(const Frame& frame, unsigned block_size, usize max_bytes
         renderer.samples_[usize(c)] = samples;
     }
     renderer.slots_ = rstd::min(usize(renderer.needs_next_band_ ? 3 : 1), bands);
+    return renderer;
+}
+
+auto BandRenderer::dc_only_components(const Frame& frame) const noexcept -> DcOnlyComponents {
+    DcOnlyComponents components;
+    for (unsigned c = 0; c < frame.count; ++c)
+        if (samples_[usize(c)].block_size == 1) components.add(c);
+    return components;
+}
+
+auto BandRenderer::allocate(const Frame& frame, usize max_bytes) -> JpegResult<empty> {
+    array<DecodeBuffer<u8>, max_components> planes;
     for (unsigned c = 0; c < frame.count; ++c) {
         const auto& component = frame.components[usize(c)];
-        const auto& samples   = renderer.samples_[usize(c)];
+        const auto& samples   = samples_[usize(c)];
         const auto  rows =
-            renderer.slots_ * block_rows_per_band(frame, component) * usize(samples.block_size);
+            slots_ * block_rows_per_band(frame, component) * usize(samples.block_size);
         auto size = samples.width.checked_mul(rows);
         if (size.is_none()) return Err(Error::LimitExceeded());
         const auto bytes = size.unwrap();
         if (bytes > max_bytes) return Err(Error::LimitExceeded());
-        auto& plane = renderer.planes_[usize(c)];
+        auto& plane = planes[usize(c)];
         plane       = DecodeBuffer<u8>(frame.working.clone());
         if (plane.try_reserve_exact(bytes).is_err()) return Err(Error::Allocation());
         plane.resize(bytes, u8());
         max_bytes -= bytes;
     }
+    planes_ = rstd::move(planes);
+    return Ok(empty {});
+}
+
+auto BandRenderer::make(const Frame& frame, unsigned block_size, usize max_bytes)
+    -> JpegResult<BandRenderer> {
+    auto renderer  = prepare(frame, block_size);
+    auto allocated = renderer.allocate(frame, max_bytes);
+    if (allocated.is_err()) return Err(allocated.unwrap_err());
     return Ok(rstd::move(renderer));
 }
 
@@ -579,12 +627,23 @@ void BandRenderer::push(const Frame& frame, usize band, CoefficientSource source
         const auto  length     = block_rows * usize(samples.block_size) * samples.width;
         auto        output     = planes_[usize(c)].deref_mut().subslice(slot * length, length);
         const auto  first      = band * block_rows;
-        const auto  blocks     = component.blocks.as_slice();
-        const auto  offset =
+        if (component.coefficients.is_Dc()) {
+            reconstruct_dc_band(component,
+                                component.coefficients.as_Dc().values.as_slice(),
+                                samples.width,
+                                output,
+                                first,
+                                block_rows);
+            continue;
+        }
+        const auto blocks = component.coefficients.as_Blocks().values.as_slice();
+        const auto offset =
             source == CoefficientSource::Band ? usize() : first * component.block_stride;
         const auto input = blocks.subslice(offset, blocks.len() - offset);
         switch (samples.block_size) {
-        case 1: reconstruct<1>(component, samples, input, output, first, block_rows); break;
+        case 1:
+            reconstruct_dc_band(component, input, samples.width, output, first, block_rows);
+            break;
         case 2: reconstruct<2>(component, samples, input, output, first, block_rows); break;
         case 4: reconstruct<4>(component, samples, input, output, first, block_rows); break;
         case 8:
@@ -639,7 +698,7 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes, Share
         const auto  samples   = component_samples(frame, component, 8);
         reconstruct<8>(component,
                        samples,
-                       component.blocks.as_slice(),
+                       component.coefficients.as_Blocks().values.as_slice(),
                        pixels.view_mut().bytes,
                        usize(),
                        component.blocks_high,
@@ -681,7 +740,7 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes, Share
         max_working_bytes -= sample_count;
         reconstruct<8>(component,
                        samples[usize(c)],
-                       component.blocks.as_slice(),
+                       component.coefficients.as_Blocks().values.as_slice(),
                        planes[usize(c)].deref_mut(),
                        usize(),
                        component.blocks_high,

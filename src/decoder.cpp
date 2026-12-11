@@ -296,11 +296,16 @@ auto coefficient_blocks(const Frame& frame, const Component& component, bool row
     return component.block_stride * rows;
 }
 
-auto coefficients_fit(const Frame& frame, usize maximum, bool row_storage) -> bool {
+auto coefficients_fit(const Frame&     frame,
+                      usize            maximum,
+                      bool             row_storage,
+                      DcOnlyComponents dc_only = {}) -> bool {
     for (unsigned i = 0; i < frame.count; ++i) {
         const auto count = coefficient_blocks(frame, frame.components[usize(i)], row_storage);
-        if (count > maximum / usize(sizeof(Block))) return false;
-        maximum -= count * usize(sizeof(Block));
+        const auto stride =
+            dc_only.contains(i) ? usize(sizeof(rstd::int32_t)) : usize(sizeof(Block));
+        if (count > maximum / stride) return false;
+        maximum -= count * stride;
     }
     return true;
 }
@@ -310,7 +315,7 @@ auto allocate_ac_masks(Frame& frame, usize max_bytes) -> usize {
     for (unsigned i = 0; i < frame.count; ++i) {
         auto& component          = frame.components[usize(i)];
         component.ac_mask_offset = count;
-        count += component.blocks.len();
+        count += component.coefficients.as_Blocks().values.len();
     }
     const auto mask_size = usize(sizeof(AcMask));
     const auto limit     = max_bytes / mask_size;
@@ -324,14 +329,26 @@ auto allocate_ac_masks(Frame& frame, usize max_bytes) -> usize {
 
 } // namespace
 
-auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage) -> JpegResult<empty> {
-    if (! coefficients_fit(frame, maximum, row_storage)) return Err(Error::LimitExceeded());
+auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage, DcOnlyComponents dc_only)
+    -> JpegResult<empty> {
+    if (! coefficients_fit(frame, maximum, row_storage, dc_only))
+        return Err(Error::LimitExceeded());
     for (unsigned i = 0; i < frame.count; ++i) {
-        auto& component  = frame.components[usize(i)];
-        component.blocks = DecodeBuffer<Block>(frame.working.clone());
-        auto count       = coefficient_blocks(frame, component, row_storage);
-        if (component.blocks.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
-        component.blocks.resize(count, Block {});
+        auto&      component = frame.components[usize(i)];
+        const auto count     = coefficient_blocks(frame, component, row_storage);
+        const auto reserve   = [&]<typename T>(DecodeBuffer<T>& values) -> bool {
+            values = DecodeBuffer<T>(frame.working.clone());
+            if (values.try_reserve_exact(count).is_err()) return false;
+            values.resize(count, T {});
+            return true;
+        };
+        if (dc_only.contains(i)) {
+            component.coefficients.replace_Dc();
+            if (! reserve(component.coefficients.as_Dc().values)) return Err(Error::Allocation());
+        } else {
+            if (! reserve(component.coefficients.as_Blocks().values))
+                return Err(Error::Allocation());
+        }
         for (usize k {}; k < usize(64); ++k) component.progression[k] = -1;
     }
     return Ok(empty {});
@@ -398,7 +415,7 @@ auto read_header(State& state, Input& input) -> JpegResult<empty> {
 auto coefficient_bytes(const Frame& frame) noexcept -> usize {
     auto bytes = frame.ac_masks.capacity() * usize(sizeof(AcMask));
     for (unsigned c = 0; c < frame.count; ++c)
-        bytes += frame.components[usize(c)].blocks.capacity() * usize(sizeof(Block));
+        bytes += frame.components[usize(c)].coefficients.bytes();
     return bytes;
 }
 
