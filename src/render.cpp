@@ -274,34 +274,42 @@ constexpr size_t chroma_pairs = 16;
 using ChromaBytes             = rstd::simd::Simd<u8, chroma_pairs>;
 using ChromaWords             = rstd::simd::Simd<u16, chroma_pairs>;
 
-template<unsigned Shift>
-void expand_chroma_pairs(ChromaRows    rows,
-                         usize         column,
-                         unsigned      even_bias,
-                         mut_ref<u8[]> output) noexcept {
+template<unsigned Shift, bool Avx2>
+[[gnu::always_inline]]
+inline void expand_chroma_pairs(ChromaRows    rows,
+                                usize         column,
+                                unsigned      even_bias,
+                                mut_ref<u8[]> output) noexcept {
     constexpr usize lanes(chroma_pairs);
     const auto      three   = ChromaWords::splat(u16(3));
     const auto      samples = [&](usize offset) {
-        const auto near = ChromaBytes::from_slice(rows.near.subslice(offset, lanes)).cast<u16>();
+        const auto near =
+            ChromaBytes::from_slice(rows.near.subslice(offset, lanes)).template cast<u16>();
         if constexpr (Shift == 4) {
-            const auto far = ChromaBytes::from_slice(rows.far.subslice(offset, lanes)).cast<u16>();
+            const auto far =
+                ChromaBytes::from_slice(rows.far.subslice(offset, lanes)).template cast<u16>();
             return near * three + far;
         } else {
             return near;
         }
     };
 
-    const auto left        = samples(column - usize(1));
-    const auto right       = samples(column);
-    const auto odd         = (left * three + right + ChromaWords::splat(u16(1u << (Shift - 1))))
-                                 .wrapping_shr(u64(Shift))
-                                 .template cast<u8>();
-    const auto even        = (right * three + left + ChromaWords::splat(u16(even_bias)))
-                                 .wrapping_shr(u64(Shift))
-                                 .template cast<u8>();
-    const auto [low, high] = odd.interleave(even);
-    low.copy_to_slice(output.subslice(usize(), lanes));
-    high.copy_to_slice(output.subslice(lanes, lanes));
+    const auto left  = samples(column - usize(1));
+    const auto right = samples(column);
+    const auto odd   = (left * three + right + ChromaWords::splat(u16(1u << (Shift - 1))))
+                           .wrapping_shr(u64(Shift));
+    const auto even =
+        (right * three + left + ChromaWords::splat(u16(even_bias))).wrapping_shr(u64(Shift));
+    if constexpr (Avx2) {
+        // On x86, the low byte holds the first phase of each pair.
+        const auto pairs = odd | even.wrapping_shl(u64(8));
+        using Output     = rstd::simd::Simd<u8, 2 * chroma_pairs>;
+        rstd::mem::transmute<Output>(pairs).copy_to_slice(output);
+    } else {
+        const auto [low, high] = odd.template cast<u8>().interleave(even.template cast<u8>());
+        low.copy_to_slice(output.subslice(usize(), lanes));
+        high.copy_to_slice(output.subslice(lanes, lanes));
+    }
 }
 
 template<typename Plane>
@@ -319,12 +327,13 @@ void write_color_samples(Plane luma, Plane cb, Plane cr, mut_ref<u8[]> output) n
     }
 }
 
-template<unsigned Shift>
-void write_h2_row(slice<u8>     luma,
-                  ChromaRows    cb,
-                  ChromaRows    cr,
-                  unsigned      even_bias,
-                  mut_ref<u8[]> output) noexcept {
+template<unsigned Shift, bool Avx2>
+[[gnu::always_inline]]
+inline void write_h2_row_impl(slice<u8>     luma,
+                              ChromaRows    cb,
+                              ChromaRows    cr,
+                              unsigned      even_bias,
+                              mut_ref<u8[]> output) noexcept {
     constexpr unsigned odd_bias     = 1u << (Shift - 1);
     const auto         chroma_width = cb.near.len();
     const auto         sample       = [&](usize column) noexcept {
@@ -342,22 +351,25 @@ void write_h2_row(slice<u8>     luma,
         return Chroma { 3 * near.cb + far.cb, 3 * near.cr + far.cr };
     };
     if constexpr (has_color_row<slice<u8>>) {
-        constexpr usize batch(32);
-        array<u8, 64>   blue, red;
+        constexpr size_t           batch_pairs = Avx2 ? 64 : 32;
+        constexpr usize            batch(batch_pairs);
+        array<u8, 2 * batch_pairs> blue, red;
         for (usize column(1); column < chroma_width;) {
             const auto      pairs = rstd::min(batch, chroma_width - column);
             constexpr usize lanes(chroma_pairs);
             usize           pair {};
             for (; pairs - pair >= lanes; pair += lanes) {
                 const auto slot = pair * usize(2);
-                expand_chroma_pairs<Shift>(cb,
-                                           column + pair,
-                                           even_bias,
-                                           blue.as_mut_slice().subslice(slot, lanes * usize(2)));
-                expand_chroma_pairs<Shift>(cr,
-                                           column + pair,
-                                           even_bias,
-                                           red.as_mut_slice().subslice(slot, lanes * usize(2)));
+                expand_chroma_pairs<Shift, Avx2>(
+                    cb,
+                    column + pair,
+                    even_bias,
+                    blue.as_mut_slice().subslice(slot, lanes * usize(2)));
+                expand_chroma_pairs<Shift, Avx2>(
+                    cr,
+                    column + pair,
+                    even_bias,
+                    red.as_mut_slice().subslice(slot, lanes * usize(2)));
             }
             if (pair != usize()) left = sample(column + pair - usize(1));
             for (; pair < pairs; ++pair) {
@@ -391,6 +403,35 @@ void write_h2_row(slice<u8>     luma,
         }
     }
     if (x < luma.len()) write(4 * left.cb, 4 * left.cr, odd_bias);
+}
+
+#if defined(__clang__) && defined(__linux__) && defined(__x86_64__)
+template<unsigned Shift>
+[[gnu::target("avx2")]]
+void write_h2_row_avx2(slice<u8>     luma,
+                       ChromaRows    cb,
+                       ChromaRows    cr,
+                       unsigned      even_bias,
+                       mut_ref<u8[]> output) noexcept {
+    write_h2_row_impl<Shift, true>(luma, cb, cr, even_bias, output);
+}
+#endif
+
+template<unsigned Shift>
+void write_h2_row(slice<u8>     luma,
+                  ChromaRows    cb,
+                  ChromaRows    cr,
+                  unsigned      even_bias,
+                  mut_ref<u8[]> output) noexcept {
+#if defined(__clang__) && defined(__linux__) && defined(__x86_64__)
+    if constexpr (has_color_row<slice<u8>>) {
+        if (cb.near.len() > usize(chroma_pairs) && __builtin_cpu_supports("avx2")) {
+            write_h2_row_avx2<Shift>(luma, cb, cr, even_bias, output);
+            return;
+        }
+    }
+#endif
+    write_h2_row_impl<Shift, false>(luma, cb, cr, even_bias, output);
 }
 
 template<typename Rows>
