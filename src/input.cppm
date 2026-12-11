@@ -32,6 +32,7 @@ public:
     auto peek(usize ahead = {}) -> JpegResult<u8>;
     void consume(usize count) noexcept;
     // The view is valid until the next read.
+    auto window(usize minimum) -> JpegResult<slice<u8>>;
     auto take(usize count) -> JpegResult<slice<u8>>;
     auto discard(usize count) -> JpegResult<empty>;
     auto require_eof() -> JpegResult<empty>;

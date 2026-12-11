@@ -79,6 +79,13 @@ void Input::consume(usize count) noexcept {
     begin_ += count;
 }
 
+auto Input::window(usize minimum) -> JpegResult<slice<u8>> {
+    auto found = available(minimum, true);
+    if (found.is_err()) return Err(found.unwrap_err());
+    if (reader_.is_none()) return Ok(bytes_.subslice(position_, bytes_.len() - position_));
+    return Ok(buffer_.as_slice().subslice(begin_, end_ - begin_));
+}
+
 auto Input::take(usize count) -> JpegResult<slice<u8>> {
     auto found = available(count, false);
     if (found.is_ok()) consume(count);

@@ -67,28 +67,54 @@ auto EntropyReader::peek(usize ahead, unsigned& value) -> bool {
     return true;
 }
 
-auto EntropyReader::refill() -> bool {
-    unsigned value;
-    if (! peek(usize(), value)) return false;
-    if (value == 0xff) {
-        unsigned stuffed;
-        if (! peek(usize(1), stuffed) || stuffed != 0) return false;
+auto EntropyReader::refill(unsigned required) -> bool {
+    while (remaining_ < required) {
+        auto found = input_->window(usize(1));
+        if (found.is_err()) {
+            error_ = Some(found.unwrap_err());
+            return false;
+        }
+        auto  bytes = found.unwrap();
+        usize consumed {};
+        while (consumed < bytes.len() && remaining_ <= 56) {
+            const auto value = bytes[consumed].to_primitive();
+            if (value == 0xff) break;
+            word_ = (word_ << 8) | value;
+            remaining_ += 8;
+            ++consumed;
+        }
+        stuffed_ <<= consumed.to_primitive();
+        input_->consume(consumed);
+        if (remaining_ >= required) return true;
+        if (consumed == bytes.len()) continue;
+
+        unsigned stuffing;
+        if (! peek(usize(1), stuffing) || stuffing != 0) return false;
+        input_->consume(usize(2));
+        word_ = (word_ << 8) | 0xffu;
+        remaining_ += 8;
+        stuffed_ = (stuffed_ << 1) | 1u;
     }
-    input_->consume(usize(value == 0xff ? 2 : 1));
-    byte_      = value;
-    remaining_ = 8;
     return true;
 }
 
+auto EntropyReader::leading(unsigned length) const noexcept -> unsigned {
+    return static_cast<unsigned>(word_ >> (remaining_ - length)) & ((1u << length) - 1u);
+}
+
 auto EntropyReader::discard_padding() noexcept -> bool {
+    if (remaining_ >= 8) return false;
     const auto mask = (1u << remaining_) - 1;
-    if ((byte_ & mask) != mask) return false;
+    if ((word_ & mask) != mask) return false;
     remaining_ = 0;
     return true;
 }
 
 auto EntropyReader::position() const noexcept -> usize {
-    return input_->position();
+    // Only whole buffered bytes are still ahead of the logical input position.
+    const auto unread   = remaining_ / 8;
+    const auto stuffing = u32(stuffed_ & ((1u << unread) - 1u)).count_ones();
+    return input_->position() - usize(unread + stuffing.to_primitive());
 }
 
 auto EntropyReader::take_error() -> Error {
@@ -97,18 +123,22 @@ auto EntropyReader::take_error() -> Error {
 }
 
 auto EntropyReader::bit(unsigned& value) -> bool {
-    if (remaining_ == 0 && ! refill()) return false;
-    value = (byte_ >> --remaining_) & 1u;
+    if (remaining_ == 0 && ! refill(1)) return false;
+    value = (word_ >> --remaining_) & 1u;
     return true;
 }
 
 auto EntropyReader::bits(unsigned length, unsigned& value) -> bool {
-    value = 0;
-    for (unsigned index = 0; index < length; ++index) {
-        unsigned digit;
-        if (! bit(digit)) return false;
-        value = (value << 1) | digit;
+    if (length == 0) {
+        value = 0;
+        return true;
     }
+    if (remaining_ < length && ! refill(length)) {
+        remaining_ = 0;
+        return false;
+    }
+    value = leading(length);
+    remaining_ -= length;
     return true;
 }
 
@@ -122,12 +152,26 @@ auto EntropyReader::magnitude(unsigned length, rstd::int32_t& value) -> bool {
 }
 
 auto EntropyReader::symbol(const HuffmanTable& table, unsigned& symbol) -> bool {
-    unsigned code = 0;
-    for (unsigned length = 1; length <= table.max_length(); ++length) {
+    unsigned code   = 0;
+    unsigned length = 0;
+    if (remaining_ == 0 && ! refill(1)) return false;
+    if (remaining_ >= HuffmanTable::lookahead) {
+        const auto bits   = leading(HuffmanTable::lookahead);
+        const auto prefix = table.lookup_prefix(bits);
+        if (prefix.length <= HuffmanTable::lookahead) {
+            remaining_ -= prefix.length;
+            symbol = prefix.symbol;
+            return true;
+        }
+        length = rstd::min(HuffmanTable::lookahead, table.max_length());
+        code   = bits >> (HuffmanTable::lookahead - length);
+        remaining_ -= length;
+    }
+    while (length < table.max_length()) {
         unsigned digit;
         if (! bit(digit)) return false;
         code       = (code << 1) | digit;
-        auto value = table.lookup(length, code);
+        auto value = table.lookup(++length, code);
         if (value.is_some()) {
             symbol = value.unwrap().to_primitive();
             return true;
@@ -326,9 +370,12 @@ ScanReader::ScanReader(State& state, Input& input, bool row_storage)
     }
 }
 
+auto ScanReader::supports_rows(const State& state) noexcept -> bool {
+    return state.frame.header.mode == Mode::Baseline && state.scan.count == state.frame.count;
+}
+
 auto ScanReader::open(State& state, Input& input, bool row_storage) -> JpegResult<ScanReader> {
-    if (row_storage &&
-        (state.frame.header.mode != Mode::Baseline || state.scan.count != state.frame.count))
+    if (row_storage && ! supports_rows(state))
         return Err(Error::Unsupported().at(input.position()));
     if (! prepare_scan(state)) return Err(Error::InvalidData().at(input.position()));
     return Ok(ScanReader(state, input, row_storage));

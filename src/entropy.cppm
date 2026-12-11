@@ -11,10 +11,12 @@ namespace lijpeg
 class EntropyReader {
     mut_ref<Input> input_;
     Option<Error>  error_;
-    unsigned       byte_ = 0, remaining_ = 0;
+    rstd::uint64_t word_ {};
+    unsigned       remaining_ {}, stuffed_ {};
 
     auto peek(usize ahead, unsigned& value) -> bool;
-    auto refill() -> bool;
+    auto refill(unsigned required) -> bool;
+    auto leading(unsigned length) const noexcept -> unsigned;
     auto discard_padding() noexcept -> bool;
 
 public:
@@ -54,6 +56,7 @@ public:
     ScanReader(ScanReader&&)                         = default;
     auto operator=(ScanReader&&) -> ScanReader&      = default;
 
+    static auto supports_rows(const State& state) noexcept -> bool;
     static auto open(State& state, Input& input, bool row_storage = false)
         -> JpegResult<ScanReader>;
     auto read_row() -> JpegResult<empty>;

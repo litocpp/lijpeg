@@ -6,7 +6,55 @@ using namespace rstd::prelude;
 
 namespace lijpeg
 {
-using HuffmanTable = licompto::CanonicalHuffman<256>;
+class HuffmanTable {
+    using Codebook                       = licompto::CanonicalHuffman<256>;
+    static constexpr unsigned cache_bits = 6;
+
+    Codebook                             codes_;
+    mutable array<u16, 1u << cache_bits> cache_ {};
+
+    [[gnu::noinline]]
+    auto cache_prefix(unsigned prefix, usize index) const noexcept -> unsigned {
+        unsigned length = lookahead + 1;
+        unsigned symbol = 0;
+        for (unsigned bits = 1; bits <= lookahead && bits <= codes_.max_length(); ++bits) {
+            auto value = codes_.lookup(bits, prefix >> (lookahead - bits));
+            if (value.is_some()) {
+                length = bits;
+                symbol = value.unwrap().to_primitive();
+                break;
+            }
+        }
+        const auto entry = ((prefix & 3u) << 12) | (length << 8) | symbol;
+        cache_[index]    = u16(entry);
+        return entry;
+    }
+
+public:
+    static constexpr unsigned lookahead = 8;
+
+    struct Prefix {
+        unsigned length;
+        unsigned symbol;
+    };
+
+    HuffmanTable() = default;
+    explicit HuffmanTable(Codebook codes): codes_(rstd::move(codes)) {}
+
+    auto max_length() const noexcept -> unsigned { return codes_.max_length(); }
+    auto lookup(unsigned length, unsigned code) const noexcept -> Option<u32> {
+        return codes_.lookup(length, code);
+    }
+    auto lookup_prefix(unsigned prefix) const noexcept -> Prefix {
+        const auto index  = usize(prefix >> (lookahead - cache_bits));
+        unsigned   entry  = cache_[index].to_primitive();
+        const auto length = (entry >> 8) & 15u;
+        // Codes that fit in the cache index are independent of the two suffix bits.
+        if (length == 0 || (length > cache_bits && (entry >> 12) != (prefix & 3u)))
+            entry = cache_prefix(prefix, index);
+        return { (entry >> 8) & 15u, entry & 255u };
+    }
+};
 
 auto make_huffman(slice<u8> length_counts, slice<u8> symbols) -> JpegResult<HuffmanTable> {
     if (length_counts.len() != usize(16) || symbols.is_empty() || symbols.len() > usize(256))
@@ -18,13 +66,13 @@ auto make_huffman(slice<u8> length_counts, slice<u8> symbols) -> JpegResult<Huff
         counts[index] = length_counts[index].to_primitive();
     for (usize index {}; index < symbols.len(); ++index)
         values[index] = symbols[index].to_primitive();
-    auto result = HuffmanTable::from_counts(counts.as_slice(),
-                                            values.as_slice().subslice(usize(), symbols.len()));
+    auto result = licompto::CanonicalHuffman<256>::from_counts(
+        counts.as_slice(), values.as_slice().subslice(usize(), symbols.len()));
     if (result.is_err()) return Err(Error::InvalidData());
     auto table = result.unwrap();
     // The all-ones code is reserved so fill bits cannot decode to a symbol.
     if (table.complete()) return Err(Error::InvalidData());
-    return Ok(rstd::move(table));
+    return Ok(HuffmanTable(rstd::move(table)));
 }
 
 namespace

@@ -204,6 +204,45 @@ TEST(JpegStream, FinishDetectsRestartEoiAndReadFailures) {
     EXPECT_EQ(error.offset(), failure);
 }
 
+TEST(JpegStream, EntropyRefillPreservesScanBoundaryAndOffsets) {
+    auto verify = [](slice<u8> bytes, usize offset, bool truncated) {
+        auto check = [&](const lijpeg::Error& error) {
+            EXPECT_EQ(error.offset(), offset);
+            EXPECT_TRUE(truncated ? error.is_UnexpectedEof() : error.is_InvalidData());
+        };
+        auto frame = lijpeg::decode(bytes);
+        ASSERT_TRUE(frame.is_err());
+        check(frame.unwrap_err());
+        for (const auto fragment : { usize(1), usize(4096) }) {
+            usize position {};
+            auto  opened = stream(bytes, position, fragment);
+            ASSERT_TRUE(opened.is_ok());
+            auto finished = opened.unwrap().finish();
+            ASSERT_TRUE(finished.is_err());
+            check(finished.unwrap_err());
+        }
+    };
+
+    const auto pixel = jpeg_fixtures::gray_pixel;
+    const auto eoi   = pixel.len() - usize(2);
+    for (auto extra : { "\x7f\x00\xa5"_bytes, "\xff\x00"_bytes }) {
+        Vec<u8> bytes;
+        bytes.extend_from_slice(pixel.subslice(usize(), eoi));
+        bytes.extend_from_slice(extra);
+        bytes.extend_from_slice(pixel.subslice(eoi, usize(2)));
+        verify(bytes.as_slice(), eoi, false);
+    }
+
+    const auto stuffed = jpeg_fixtures::gray_baseline;
+    usize      marker {};
+    while (marker + usize(1) < stuffed.len() &&
+           (stuffed[marker] != u8(0xff) || stuffed[marker + usize(1)] != u8())) {
+        ++marker;
+    }
+    ASSERT_LT(marker + usize(1), stuffed.len());
+    verify(stuffed.subslice(usize(), marker + usize(1)), marker, true);
+}
+
 TEST(JpegStream, ExposesIccMarkerAndChecksExactEoi) {
     for (auto bytes : { jpeg_fixtures::gray_baseline, jpeg_fixtures::gray_progressive }) {
         Vec<u8> tagged;
