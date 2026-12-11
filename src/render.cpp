@@ -85,6 +85,20 @@ inline auto reconstruct_rows(const array<f64, 64>& coefficients, const Output& o
     return false;
 }
 
+template<unsigned Size, typename Read>
+constexpr auto has_reduced_inverse_from() noexcept -> bool {
+    using namespace liffto;
+    return requires(Read read, array<f64, Size * Size>& samples) {
+        inverse_dct_8x8_reduced_from<Size>(read, samples);
+    };
+}
+
+template<unsigned Size, typename Read>
+void reconstruct_reduced_with(Read read, array<f64, Size * Size>& samples) noexcept {
+    using namespace liffto;
+    inverse_dct_8x8_reduced_from<Size>(read, samples);
+}
+
 template<unsigned Size, bool SparseRows = false>
 void reconstruct_blocks(const Component&        component,
                         const ComponentSamples& geometry,
@@ -127,25 +141,31 @@ void reconstruct_blocks(const Component&        component,
                     continue;
                 }
             }
-            const auto used_coefficients = Size == 1 ? usize(1) : usize(64);
-            for (usize k {}; k < used_coefficients; ++k) {
-                coefficients[k] =
-                    f64(static_cast<double>(block[k]) * component.quantization[k].to_primitive());
-            }
-            if constexpr (Size == 8) {
-                if constexpr (SparseRows) {
-                    if (rows == 8 && columns == 8) {
-                        const auto store = [&](unsigned y, const array<double, 8>& row) noexcept {
-                            write_sample_row(
-                                row.as_slice(),
-                                destination.subslice(usize((top + y) * width + left), usize(8)));
-                        };
-                        if (reconstruct_rows(coefficients, store)) continue;
-                    }
-                }
-                liffto::inverse_dct_8x8(coefficients, samples);
+            const auto read = [&](usize k) noexcept {
+                return f64(static_cast<double>(block[k]) *
+                           component.quantization[k].to_primitive());
+            };
+            if constexpr (Size == 2 && has_reduced_inverse_from<Size, decltype(read)>()) {
+                reconstruct_reduced_with<Size>(read, samples);
             } else {
-                liffto::inverse_dct_8x8_reduced<Size>(coefficients, samples);
+                const auto used_coefficients = Size == 1 ? usize(1) : usize(64);
+                for (usize k {}; k < used_coefficients; ++k) coefficients[k] = read(k);
+                if constexpr (Size == 8) {
+                    if constexpr (SparseRows) {
+                        if (rows == 8 && columns == 8) {
+                            const auto store = [&](unsigned                y,
+                                                   const array<double, 8>& row) noexcept {
+                                write_sample_row(row.as_slice(),
+                                                 destination.subslice(
+                                                     usize((top + y) * width + left), usize(8)));
+                            };
+                            if (reconstruct_rows(coefficients, store)) continue;
+                        }
+                    }
+                    liffto::inverse_dct_8x8(coefficients, samples);
+                } else {
+                    liffto::inverse_dct_8x8_reduced<Size>(coefficients, samples);
+                }
             }
 
             if constexpr (Size == 8) {
