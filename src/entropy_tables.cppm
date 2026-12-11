@@ -14,10 +14,10 @@ class HuffmanTable {
     mutable array<u16, 1u << cache_bits> cache_ {};
 
     [[gnu::noinline]]
-    auto cache_prefix(unsigned prefix, usize index) const noexcept -> unsigned {
+    auto cache_prefix(unsigned prefix, usize index, unsigned start) const noexcept -> unsigned {
         unsigned length = lookahead + 1;
         unsigned symbol = 0;
-        for (unsigned bits = 1; bits <= lookahead && bits <= codes_.max_length(); ++bits) {
+        for (unsigned bits = start; bits <= lookahead && bits <= codes_.max_length(); ++bits) {
             auto value = codes_.lookup(bits, prefix >> (lookahead - bits));
             if (value.is_some()) {
                 length = bits;
@@ -45,13 +45,14 @@ public:
     auto lookup(unsigned length, unsigned code) const noexcept -> Option<u32> {
         return codes_.lookup(length, code);
     }
-    auto lookup_prefix(unsigned prefix) const noexcept -> Prefix {
+    [[gnu::always_inline]]
+    inline auto lookup_prefix(unsigned prefix) const noexcept -> Prefix {
         const auto index  = usize(prefix >> (lookahead - cache_bits));
         unsigned   entry  = cache_[index].to_primitive();
         const auto length = (entry >> 8) & 15u;
         // Codes that fit in the cache index are independent of the two suffix bits.
         if (length == 0 || (length > cache_bits && (entry >> 12) != (prefix & 3u)))
-            entry = cache_prefix(prefix, index);
+            entry = cache_prefix(prefix, index, length == 0 ? 1u : cache_bits + 1);
         return { (entry >> 8) & 15u, entry & 255u };
     }
 };

@@ -354,6 +354,30 @@ TEST(Jpeg, RejectsInvalidHuffmanAndProgressiveHeaders) {
     EXPECT_TRUE(broken_scan.unwrap_err().is_InvalidData());
 }
 
+TEST(Jpeg, RejectsInvalidSequentialAcSymbolsAtEveryScale) {
+    auto bytes = copy_bytes(jpeg_fixtures::gray_pixel);
+    auto scan  = header_marker(bytes.as_slice(), u8(0xda)).unwrap();
+    ASSERT_EQ(bytes[scan - usize(1)], u8(0));
+    for (auto symbol : { u8(0x10), u8(0x0b) }) {
+        bytes[scan - usize(1)] = symbol;
+        for (auto scale : { lijpeg::Scale::Full,
+                            lijpeg::Scale::Half,
+                            lijpeg::Scale::Quarter,
+                            lijpeg::Scale::Eighth }) {
+            auto opened = lijpeg::StreamDecoder::open(rstd::io::Cursor(bytes.as_slice()));
+            ASSERT_TRUE(opened.is_ok());
+            auto decoder = opened.unwrap();
+            ASSERT_TRUE(decoder.set_scale(scale).is_ok());
+            array<u8, 1> row {};
+            auto         result = decoder.read_row(row.as_mut_slice());
+            ASSERT_TRUE(result.is_err());
+            auto error = result.unwrap_err();
+            EXPECT_TRUE(error.is_InvalidData());
+            EXPECT_EQ(error.offset(), bytes.len() - usize(2));
+        }
+    }
+}
+
 TEST(Jpeg, RejectsWrongRestartAndTruncation) {
     auto bytes = copy_bytes(jpeg_fixtures::ycbcr420_restart);
     auto sop   = header_marker(bytes.as_slice(), u8(0xda));

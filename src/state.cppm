@@ -6,7 +6,8 @@ using namespace rstd::prelude;
 
 namespace lijpeg
 {
-using Block = array<rstd::int32_t, 64>;
+using Block  = array<rstd::int32_t, 64>;
+using AcMask = rstd::uint64_t;
 using rstd::alloc::SharedAllocator;
 template<typename T>
 using DecodeBuffer                       = ::alloc::vec::Vec<T, SharedAllocator>;
@@ -17,6 +18,7 @@ struct Component {
     usize               sample_width {}, sample_height {};
     usize               blocks_wide {}, blocks_high {}, block_stride {}, padded_rows {};
     DecodeBuffer<Block> blocks;
+    usize               ac_mask_offset {};
     array<int, 64>      progression {};
     array<u16, 64>      quantization {};
     bool                quant_set = false;
@@ -27,6 +29,7 @@ struct Frame {
     unsigned                         count {}, max_h {}, max_v {};
     usize                            mcu_cols {}, mcu_rows {};
     array<Component, max_components> components;
+    DecodeBuffer<AcMask>             ac_masks;
     SharedAllocator                  working;
 };
 

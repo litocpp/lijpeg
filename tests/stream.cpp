@@ -47,6 +47,25 @@ auto stream(slice<u8>            bytes,
         Fragmented { bytes, mut_ref<usize>::from_ref(position), fragment, fail_at });
     return lijpeg::StreamDecoder::open(rstd::move(input), limits, working_bytes);
 }
+
+auto progressive_refinement_sample() -> Vec<u8> {
+    Vec<u8> bytes;
+    bytes.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
+    bytes.resize(bytes.len() + usize(64), u8(16));
+    bytes.extend_from_slice(
+        "\xff\xc2\x00\x0b\x08\x00\x08\x00\x18\x01\x01\x11\x00"
+        "\xff\xc4\x00\x2b\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x10\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xf0\x00\x10\x11"
+        "\xa1"
+        "\xff\xdd\x00\x04\x00\x02"
+        "\xff\xda\x00\x08\x01\x01\x00\x00\x00\x00\x3f\xff\xd0\x7f"
+        "\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x02\x10\x32\x4d\x2f\xff\xd0\x15"
+        "\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x21\x34\x5b\xff\xd0\x5f"
+        "\xff\xda\x00\x08\x01\x01\x00\x01\x02\x10\x67\xff\xd0\x4f"
+        "\xff\xda\x00\x08\x01\x01\x00\x12\x3f\x10\x6d\xff\xd0\x5f"
+        "\xff\xd9"_bytes);
+    return bytes;
+}
 } // namespace
 
 TEST(JpegStream, BaselineRowsMatchFullDecodeAcrossShortReads) {
@@ -106,6 +125,98 @@ TEST(JpegStream, ProgressiveAndSeparatedBaselineUsePreparedFullDecode) {
         auto output = decoded.unwrap();
         EXPECT_EQ(output.pixels.bytes(), expected.pixels.bytes());
         EXPECT_EQ(position, bytes.len());
+    }
+}
+
+TEST(JpegStream, ProgressiveRefinementMasksMatchFallbackAcrossBandsAndRestarts) {
+    auto                       bytes             = progressive_refinement_sample();
+    constexpr auto             coefficient_bytes = usize(3 * 64 * sizeof(rstd::int32_t));
+    const lijpeg::DecodeLimits fallback { .max_coefficient_bytes = coefficient_bytes };
+    auto                       indexed = lijpeg::decode(bytes.as_slice());
+    ASSERT_TRUE(indexed.is_ok());
+    auto scalar = lijpeg::decode(bytes.as_slice(), fallback);
+    ASSERT_TRUE(scalar.is_ok());
+    EXPECT_EQ(indexed->pixels.bytes(), scalar->pixels.bytes());
+    // The first block ends with AC coefficients {1: 6, 2: -5, 20: 7, 21: -3, 63: -6}.
+    EXPECT_EQ(indexed->pixels.view().row(u32()).unwrap(),
+              "\x8a\x8b\x7f\x82\x72\x74\x69\x6a\x80\x80\x80\x80"
+              "\x80\x80\x80\x80\x91\x8e\x89\x83\x7d\x77\x72\x6f"_bytes);
+
+    usize                      position {};
+    const lijpeg::DecodeLimits exact { .max_input_bytes = bytes.len(), .require_eof = true };
+    auto                       opened = stream(bytes.as_slice(), position, usize(1), exact);
+    ASSERT_TRUE(opened.is_ok());
+    auto       decoder = opened.unwrap();
+    const auto working_bytes =
+        decoder.buffer_usage().input_bytes + coefficient_bytes + indexed->pixels.bytes().len();
+    ASSERT_TRUE(decoder.reserve_working_bytes(usize(16 * 1024) - working_bytes).is_ok());
+    auto streamed = rstd::move(decoder).decode();
+    ASSERT_TRUE(streamed.is_ok());
+    EXPECT_EQ(streamed->pixels.bytes(), indexed->pixels.bytes());
+    EXPECT_EQ(position, bytes.len());
+
+    auto reject = [&](slice<u8> candidate, bool truncated) {
+        auto fast = lijpeg::decode(candidate);
+        auto slow = lijpeg::decode(candidate, fallback);
+        ASSERT_TRUE(fast.is_err());
+        ASSERT_TRUE(slow.is_err());
+        auto fast_error = fast.unwrap_err();
+        auto slow_error = slow.unwrap_err();
+        if (truncated) {
+            EXPECT_TRUE(fast_error.is_UnexpectedEof());
+            EXPECT_TRUE(slow_error.is_UnexpectedEof());
+        } else {
+            EXPECT_TRUE(fast_error.is_InvalidData());
+            EXPECT_TRUE(slow_error.is_InvalidData());
+        }
+        EXPECT_EQ(fast_error.offset(), slow_error.offset());
+    };
+    reject(bytes.as_slice().subslice(usize(), usize(177)), true);
+    bytes[usize(179)] = u8(0xd3);
+    reject(bytes.as_slice(), false);
+    bytes[usize(179)] = u8(0xd0);
+    bytes[usize(191)] = u8(0x2f);
+    reject(bytes.as_slice(), false);
+}
+
+TEST(JpegStream, ProgressiveRefinementFallsBackOnMaskAllocationFailure) {
+    using rstd::alloc::BudgetAllocator;
+    using rstd::alloc::SharedAllocator;
+
+    auto    bytes = progressive_refinement_sample();
+    Vec<u8> with_large_marker;
+    with_large_marker.extend_from_slice(bytes.as_slice().subslice(usize(), usize(166)));
+    with_large_marker.extend_from_slice("\xff\xe0\x10\x06"_bytes);
+    with_large_marker.resize(with_large_marker.len() + usize(4100), u8());
+    with_large_marker.extend_from_slice(
+        bytes.as_slice().subslice(usize(166), bytes.len() - usize(166)));
+    auto decode = [](slice<u8>                input,
+                     const BudgetAllocator<>& working) -> lijpeg::JpegResult<lijpeg::Image> {
+        usize position {};
+        auto  opened = lijpeg::StreamDecoder::open(
+            Fragmented { input, mut_ref<usize>::from_ref(position), usize(1) },
+            { .max_input_bytes = input.len() },
+            usize(16 * 1024),
+            SharedAllocator::make(working.clone()));
+        if (opened.is_err()) return Err(opened.unwrap_err());
+        auto decoder  = opened.unwrap();
+        auto reserved = decoder.reserve_working_bytes(usize());
+        if (reserved.is_err()) return Err(reserved.unwrap_err());
+        return rstd::move(decoder).decode();
+    };
+
+    for (auto input : { bytes.as_slice(), with_large_marker.as_slice() }) {
+        auto generous = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+        auto indexed  = decode(input, generous);
+        ASSERT_TRUE(indexed.is_ok());
+        auto constrained = BudgetAllocator<>::try_make(generous.statistics().peak_bytes -
+                                                       usize(3 * sizeof(rstd::uint64_t)))
+                               .unwrap();
+        auto fallback    = decode(input, constrained);
+        ASSERT_TRUE(fallback.is_ok());
+        EXPECT_EQ(constrained.statistics().failures, usize(1));
+        EXPECT_EQ(constrained.statistics().live_bytes, usize());
+        EXPECT_EQ(fallback->pixels.bytes(), indexed->pixels.bytes());
     }
 }
 

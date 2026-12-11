@@ -68,7 +68,8 @@ auto segment_error(Error error, usize start) -> Error {
     return error;
 }
 
-auto next_segment(Input& input) -> JpegResult<Segment> {
+auto next_segment(Input& input, Frame& frame, Option<usize> input_limit_without_masks)
+    -> JpegResult<Segment> {
     auto start = input.position();
     auto code  = next_marker(input);
     if (code.is_err()) return Err(code.unwrap_err());
@@ -93,6 +94,16 @@ auto next_segment(Input& input) -> JpegResult<Segment> {
         return Ok(Segment { marker, {}, start, has_icc_profile });
     }
     auto payload = input.take(count);
+    if (payload.is_err() && ! frame.ac_masks.is_empty()) {
+        auto error = payload.unwrap_err();
+        if (! error.is_Allocation()) return Err(segment_error(rstd::move(error), start));
+        frame.ac_masks = {};
+        if (input_limit_without_masks.is_some()) {
+            auto restored = input.set_buffer_limit(*input_limit_without_masks);
+            if (restored.is_err()) return Err(restored.unwrap_err());
+        }
+        payload = input.take(count);
+    }
     if (payload.is_err()) return Err(segment_error(payload.unwrap_err(), start));
     return Ok(Segment { marker, payload.unwrap(), start });
 }
@@ -294,6 +305,23 @@ auto coefficients_fit(const Frame& frame, usize maximum, bool row_storage) -> bo
     return true;
 }
 
+auto allocate_ac_masks(Frame& frame, usize max_bytes) -> usize {
+    usize count {};
+    for (unsigned i = 0; i < frame.count; ++i) {
+        auto& component          = frame.components[usize(i)];
+        component.ac_mask_offset = count;
+        count += component.blocks.len();
+    }
+    const auto mask_size = usize(sizeof(AcMask));
+    const auto limit     = max_bytes / mask_size;
+    if (count > limit) return {};
+    DecodeBuffer<AcMask> masks(frame.working.clone());
+    if (masks.try_reserve_exact(count).is_err() || masks.capacity() > limit) return {};
+    masks.resize(count, AcMask {});
+    frame.ac_masks = rstd::move(masks);
+    return frame.ac_masks.capacity() * mask_size;
+}
+
 } // namespace
 
 auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage) -> JpegResult<empty> {
@@ -308,9 +336,10 @@ auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage) -> Jpe
     }
     return Ok(empty {});
 }
-auto read_until_scan(State& state, Input& input) -> JpegResult<bool> {
+auto read_until_scan(State& state, Input& input, Option<usize> input_limit_without_masks)
+    -> JpegResult<bool> {
     for (;;) {
-        auto read = next_segment(input);
+        auto read = next_segment(input, state.frame, input_limit_without_masks);
         if (read.is_err()) return Err(read.unwrap_err());
         state.position            = input.position();
         auto              segment = read.unwrap();
@@ -367,7 +396,7 @@ auto read_header(State& state, Input& input) -> JpegResult<empty> {
 }
 
 auto coefficient_bytes(const Frame& frame) noexcept -> usize {
-    usize bytes {};
+    auto bytes = frame.ac_masks.capacity() * usize(sizeof(AcMask));
     for (unsigned c = 0; c < frame.count; ++c)
         bytes += frame.components[usize(c)].blocks.capacity() * usize(sizeof(Block));
     return bytes;
@@ -440,20 +469,49 @@ auto decode_frame(State&          state,
     auto       allocated      = allocate_coefficients(
         frame, rstd::min(limits.max_coefficient_bytes, working_budget - input.buffer_bytes()));
     if (allocated.is_err()) return Err(allocated.unwrap_err());
-    const auto after_coefficients = working_budget - coefficient_bytes(frame);
-    if (max_working_bytes.is_some()) {
+    const auto coefficients       = coefficient_bytes(frame);
+    const auto after_coefficients = working_budget - coefficients;
+    const auto input_limit_without_masks =
+        max_working_bytes.is_some() ? Some(usize(after_coefficients)) : None<usize>();
+    if (input_limit_without_masks.is_some()) {
         auto input_limit = input.set_buffer_limit(after_coefficients);
         if (input_limit.is_err()) return Err(input_limit.unwrap_err());
     }
-    for (;;) {
-        auto quantization = latch_quantization(state);
-        if (quantization.is_err()) return Err(quantization.unwrap_err());
-        auto scan = decode_scan(state, input);
-        if (scan.is_err()) return Err(scan.unwrap_err());
-        auto next = read_until_scan(state, input);
-        if (next.is_err()) return Err(next.unwrap_err());
-        if (! next.unwrap()) break;
+    auto decoded = [&]() -> JpegResult<empty> {
+        bool try_ac_masks = frame.header.mode == Mode::Progressive;
+        for (;;) {
+            auto quantization = latch_quantization(state);
+            if (quantization.is_err()) return quantization;
+            if (try_ac_masks && state.scan.ss != 0) {
+                try_ac_masks = false;
+                auto space   = limits.max_coefficient_bytes.saturating_sub(coefficients);
+                if (max_working_bytes.is_some()) {
+                    constexpr auto max_payload = usize(u16::MAX.to_primitive() - 2);
+                    // Keep room for a later segment to grow the reader buffer.
+                    const auto input_space = rstd::cmp::max(
+                        input.buffer_bytes(), rstd::min(max_payload, limits.max_input_bytes));
+                    space = rstd::min(space, after_coefficients.saturating_sub(input_space));
+                }
+                const auto masks = allocate_ac_masks(frame, space);
+                if (masks != usize() && max_working_bytes.is_some() &&
+                    input.set_buffer_limit(after_coefficients - masks).is_err())
+                    frame.ac_masks = {};
+            }
+            auto scan = decode_scan(state, input);
+            if (scan.is_err()) return scan;
+            auto next = read_until_scan(state, input, input_limit_without_masks);
+            if (next.is_err()) return Err(next.unwrap_err());
+            if (! next.unwrap()) return Ok(empty {});
+        }
+    }();
+    if (! frame.ac_masks.is_empty()) {
+        frame.ac_masks = {};
+        if (max_working_bytes.is_some()) {
+            auto restored = input.set_buffer_limit(after_coefficients);
+            if (restored.is_err() && decoded.is_ok()) return Err(restored.unwrap_err());
+        }
     }
+    if (decoded.is_err()) return Err(decoded.unwrap_err());
     if (limits.require_eof) {
         auto end = input.require_eof();
         if (end.is_err()) return Err(end.unwrap_err());

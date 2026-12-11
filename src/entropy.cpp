@@ -199,6 +199,61 @@ auto EntropyReader::finish() -> bool {
     return discard_padding() && peek(usize(), value) && value == 0xff;
 }
 
+auto ScanReader::read_sequential_block(Block&              block,
+                                       const HuffmanTable& dc_table,
+                                       const HuffmanTable& ac_table,
+                                       rstd::int32_t&      predictor) -> bool {
+    unsigned      length;
+    rstd::int32_t value;
+    if (! input_.symbol(dc_table, length) || length > 11 || ! input_.magnitude(length, value) ||
+        ! assign_coefficient(predictor, rstd::int64_t(predictor) + value))
+        return false;
+    block[usize()] = predictor;
+
+    for (unsigned index = 1; index < 64;) {
+        unsigned symbol;
+        if (! input_.symbol(ac_table, symbol)) return false;
+        const auto zeros = symbol >> 4;
+        length           = symbol & 15u;
+        if (length == 0) {
+            if (zeros == 0) return true;
+            if (zeros != 15 || 64 - index < 16) return false;
+            index += 16;
+        } else {
+            if (length > 10 || zeros > 63 - index) return false;
+            index += zeros;
+            if (! input_.magnitude(length, value)) return false;
+            block[usize(zigzag[usize(index)])] = value;
+            ++index;
+        }
+    }
+    return true;
+}
+
+auto ScanReader::read_sequential_mcu(usize x, usize y) -> bool {
+    const auto count = state_->scan.count;
+    for (unsigned index = 0; index < count; ++index) {
+        const auto& entry     = state_->scan.components[usize(index)];
+        auto&       component = state_->frame.components[usize(entry.index)];
+        const auto& dc_table  = state_->tables[usize(0)][usize(entry.dc)];
+        const auto& ac_table  = state_->tables[usize(1)][usize(entry.ac)];
+        auto&       predictor = dc_predictors_[usize(entry.index)];
+        const auto  h         = usize(count == 1 ? 1u : component.h);
+        const auto  v         = usize(count == 1 ? 1u : component.v);
+        const auto  top       = (y * v) * component.block_stride + x * h;
+        for (usize row {}; row < v; ++row) {
+            const auto first = top + row * component.block_stride;
+            if (first > component.blocks.len() || h > component.blocks.len() - first) return false;
+            for (usize column {}; column < h; ++column) {
+                auto& block = component.blocks[first + column];
+                if (row_storage_) block = Block {};
+                if (! read_sequential_block(block, dc_table, ac_table, predictor)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 auto ScanReader::dc(Block& block, const ScanComponent& entry) -> bool {
     auto& coefficient = block[usize(0)];
     auto  quantum     = 1u << state_->scan.al;
@@ -226,16 +281,16 @@ auto ScanReader::eob_run(unsigned length) -> bool {
     return true;
 }
 
-auto ScanReader::ac_first(Block& block, const ScanComponent& entry, unsigned start, unsigned end)
-    -> bool {
+template<bool Indexed>
+auto ScanReader::ac_first(Block& block, const ScanComponent& entry, AcMask& mask) -> bool {
     if (eob_blocks_ != 0) {
         --eob_blocks_;
         return true;
     }
 
-    auto progressive = state_->frame.header.mode == Mode::Progressive;
-    auto quantum     = 1u << state_->scan.al;
-    for (auto index = start; index <= end;) {
+    const auto quantum = 1u << state_->scan.al;
+    const auto end     = state_->scan.se;
+    for (auto index = state_->scan.ss; index <= end;) {
         unsigned symbol;
         if (! input_.symbol(state_->tables[usize(1)][usize(entry.ac)], symbol)) return false;
         auto zeros  = symbol >> 4;
@@ -244,7 +299,6 @@ auto ScanReader::ac_first(Block& block, const ScanComponent& entry, unsigned sta
             if (end + 1 - index < 16) return false;
             index += 16;
         } else if (length == 0) {
-            if (! progressive) return zeros == 0;
             if (! eob_run(zeros)) return false;
             --eob_blocks_;
             return true;
@@ -256,6 +310,7 @@ auto ScanReader::ac_first(Block& block, const ScanComponent& entry, unsigned sta
                 ! assign_coefficient(block[usize(zigzag[usize(index)])],
                                      rstd::int64_t(value) * quantum))
                 return false;
+            if constexpr (Indexed) mask |= AcMask(1) << index;
             ++index;
         }
     }
@@ -273,28 +328,48 @@ auto ScanReader::refine(rstd::int32_t& coefficient, unsigned quantum) -> bool {
         coefficient, value + (value < 0 ? -rstd::int64_t(quantum) : rstd::int64_t(quantum)));
 }
 
-auto ScanReader::refine_rest(Block& block, unsigned start, unsigned end, unsigned quantum) -> bool {
-    for (auto index = start; index <= end; ++index) {
-        auto& coefficient = block[usize(zigzag[usize(index)])];
-        if (coefficient != 0 && ! refine(coefficient, quantum)) return false;
+template<bool Indexed>
+auto ScanReader::refine_rest(Block&   block,
+                             unsigned start,
+                             unsigned end,
+                             unsigned quantum,
+                             AcMask   active) -> bool {
+    if constexpr (Indexed) {
+        while (active != 0) {
+            const auto index = static_cast<unsigned>(__builtin_ctzll(active));
+            if (! refine(block[usize(zigzag[usize(index)])], quantum)) return false;
+            active &= active - 1;
+        }
+    } else {
+        for (auto index = start; index <= end; ++index) {
+            auto& coefficient = block[usize(zigzag[usize(index)])];
+            if (coefficient != 0 && ! refine(coefficient, quantum)) return false;
+        }
     }
     --eob_blocks_;
     return true;
 }
 
-auto ScanReader::ac_refine(Block& block, const ScanComponent& entry) -> bool {
-    auto quantum = 1u << state_->scan.al;
-    auto end     = state_->scan.se;
-    if (eob_blocks_ != 0) return refine_rest(block, state_->scan.ss, end, quantum);
+template<bool Indexed>
+auto ScanReader::ac_refine(Block& block, const ScanComponent& entry, AcMask& mask) -> bool {
+    const auto quantum = 1u << state_->scan.al;
+    const auto end     = state_->scan.se;
+    auto       index   = state_->scan.ss;
+    AcMask     active {};
+    if constexpr (Indexed) {
+        constexpr AcMask all = ~AcMask {};
+        active               = mask & (all << index) & (all >> (63 - end));
+    }
+    if (eob_blocks_ != 0) return refine_rest<Indexed>(block, index, end, quantum, active);
 
-    for (auto index = state_->scan.ss; index <= end;) {
+    while (index <= end) {
         unsigned symbol;
         if (! input_.symbol(state_->tables[usize(1)][usize(entry.ac)], symbol)) return false;
         auto zeros  = symbol >> 4;
         auto length = symbol & 15u;
         if (length == 0 && zeros != 15) {
             if (! eob_run(zeros)) return false;
-            return refine_rest(block, index, end, quantum);
+            return refine_rest<Indexed>(block, index, end, quantum, active);
         }
 
         rstd::int32_t value = 0;
@@ -306,16 +381,37 @@ auto ScanReader::ac_refine(Block& block, const ScanComponent& entry) -> bool {
         }
         // The run counts zeros only. A nonzero coefficient always consumes its refinement bit.
         auto zeros_to_visit = zeros + 1;
-        while (index <= end) {
-            auto& coefficient = block[usize(zigzag[usize(index++)])];
-            if (coefficient != 0) {
-                if (! refine(coefficient, quantum)) return false;
-            } else if (--zeros_to_visit == 0) {
-                coefficient = value;
-                break;
+        if constexpr (Indexed) {
+            while (index <= end) {
+                const auto next =
+                    active != 0 ? static_cast<unsigned>(__builtin_ctzll(active)) : end + 1;
+                const auto gap = next - index;
+                if (zeros_to_visit <= gap) {
+                    index += zeros_to_visit;
+                    zeros_to_visit = 0;
+                    break;
+                }
+                zeros_to_visit -= gap;
+                if (active == 0 || ! refine(block[usize(zigzag[usize(next)])], quantum))
+                    return false;
+                index = next + 1;
+                active &= active - 1;
+            }
+        } else {
+            while (index <= end) {
+                auto& coefficient = block[usize(zigzag[usize(index++)])];
+                if (coefficient != 0) {
+                    if (! refine(coefficient, quantum)) return false;
+                } else if (--zeros_to_visit == 0) {
+                    break;
+                }
             }
         }
         if (zeros_to_visit != 0) return false;
+        if (value != 0) {
+            block[usize(zigzag[usize(index - 1)])] = value;
+            if constexpr (Indexed) mask |= AcMask(1) << (index - 1);
+        }
     }
     return true;
 }
@@ -325,13 +421,16 @@ auto ScanReader::read_block(Component& component, const ScanComponent& entry, us
     auto index = y * component.block_stride + x;
     if (index >= component.blocks.len()) return false;
     auto& block = component.blocks[index];
-    if (row_storage_) block = Block {};
-    auto& scan = state_->scan;
-    if (state_->frame.header.mode != Mode::Progressive)
-        return dc(block, entry) && ac_first(block, entry, 1, 63);
+    auto& scan  = state_->scan;
     if (scan.ss == 0) return dc(block, entry);
-    if (scan.ah == 0) return ac_first(block, entry, scan.ss, scan.se);
-    return ac_refine(block, entry);
+    auto& masks = state_->frame.ac_masks;
+    if (masks.is_empty()) {
+        AcMask unused {};
+        return scan.ah == 0 ? ac_first<false>(block, entry, unused)
+                            : ac_refine<false>(block, entry, unused);
+    }
+    auto& mask = masks[component.ac_mask_offset + index];
+    return scan.ah == 0 ? ac_first<true>(block, entry, mask) : ac_refine<true>(block, entry, mask);
 }
 
 auto ScanReader::read_mcu(usize x, usize y) -> bool {
@@ -385,24 +484,34 @@ auto ScanReader::read_row() -> JpegResult<empty> {
     if (failed_ || rows_read_ == rows_) return Err(Error::InvalidState().at(input_.position()));
     const auto y                = row_storage_ ? usize() : rows_read_;
     const auto restart_interval = state_->restart_interval;
-    for (usize x {}; x < columns_; ++x) {
-        if (restart_interval != 0 && interval_remaining_ == 0) {
-            if (eob_blocks_ != 0 || ! input_.restart(next_restart_)) {
+    const auto decode_row       = [&](const auto& read) -> JpegResult<empty> {
+        for (usize x {}; x < columns_; ++x) {
+            if (restart_interval != 0 && interval_remaining_ == 0) {
+                if (eob_blocks_ != 0 || ! input_.restart(next_restart_)) {
+                    failed_ = true;
+                    return Err(input_.take_error());
+                }
+                next_restart_       = (next_restart_ + 1) & 7;
+                interval_remaining_ = restart_interval;
+                for (auto& predictor : dc_predictors_) predictor = 0;
+            }
+            if (! read(x, y)) {
                 failed_ = true;
                 return Err(input_.take_error());
             }
-            next_restart_       = (next_restart_ + 1) & 7;
-            interval_remaining_ = restart_interval;
-            for (auto& predictor : dc_predictors_) predictor = 0;
+            if (restart_interval != 0) --interval_remaining_;
         }
-        if (! read_mcu(x, y)) {
-            failed_ = true;
-            return Err(input_.take_error());
-        }
-        if (restart_interval != 0) --interval_remaining_;
+        ++rows_read_;
+        return Ok(empty {});
+    };
+    if (state_->frame.header.mode != Mode::Progressive) {
+        return decode_row([&](usize x, usize row) {
+            return read_sequential_mcu(x, row);
+        });
     }
-    ++rows_read_;
-    return Ok(empty {});
+    return decode_row([&](usize x, usize row) {
+        return read_mcu(x, row);
+    });
 }
 
 auto ScanReader::finish() -> JpegResult<empty> {

@@ -41,12 +41,21 @@ class ScanReader {
     bool                                 row_storage_, failed_ = false, finished_ = false;
 
     ScanReader(State& state, Input& input, bool row_storage);
+    auto read_sequential_block(Block&              block,
+                               const HuffmanTable& dc_table,
+                               const HuffmanTable& ac_table,
+                               rstd::int32_t&      predictor) -> bool;
+    auto read_sequential_mcu(usize x, usize y) -> bool;
     auto dc(Block& block, const ScanComponent& entry) -> bool;
     auto eob_run(unsigned length) -> bool;
-    auto ac_first(Block& block, const ScanComponent& entry, unsigned start, unsigned end) -> bool;
+    template<bool Indexed>
+    auto ac_first(Block& block, const ScanComponent& entry, AcMask& mask) -> bool;
     auto refine(rstd::int32_t& coefficient, unsigned quantum) -> bool;
-    auto refine_rest(Block& block, unsigned start, unsigned end, unsigned quantum) -> bool;
-    auto ac_refine(Block& block, const ScanComponent& entry) -> bool;
+    template<bool Indexed>
+    auto refine_rest(Block& block, unsigned start, unsigned end, unsigned quantum, AcMask active)
+        -> bool;
+    template<bool Indexed>
+    auto ac_refine(Block& block, const ScanComponent& entry, AcMask& mask) -> bool;
     auto read_block(Component& component, const ScanComponent& entry, usize x, usize y) -> bool;
     auto read_mcu(usize x, usize y) -> bool;
 
