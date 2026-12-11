@@ -210,7 +210,35 @@ auto EntropyReader::symbol(const Table& table, unsigned& symbol) -> bool {
         code   = bits >> (HuffmanTable::lookahead - length);
         remaining_ -= length;
     } else {
+        const auto buffered = remaining_;
+        code                = leading(buffered);
+        // Unavailable suffix bits can only select a code that extends beyond the buffer.
+        const auto index  = code << (HuffmanTable::lookahead - buffered);
+        const auto prefix = table.lookup_prefix(index);
+        if (prefix.length <= buffered) {
+            remaining_ -= prefix.length;
+            symbol = prefix.symbol;
+            return true;
+        }
         limit = table.max_length();
+        if (limit <= buffered) {
+            remaining_ -= limit;
+            return false;
+        }
+        // The fallback would consume every buffered bit before reaching this refill.
+        remaining_ = 0;
+        if (! refill(1)) return false;
+        const auto needed = rstd::min(HuffmanTable::lookahead, limit) - buffered;
+        code              = (code << needed) | leading(needed);
+        const auto completed =
+            table.lookup_prefix(code << (HuffmanTable::lookahead - buffered - needed));
+        if (completed.length <= buffered + needed) {
+            remaining_ -= completed.length - buffered;
+            symbol = completed.symbol;
+            return true;
+        }
+        length = buffered + needed;
+        remaining_ -= needed;
     }
     while (length < limit) {
         unsigned digit;
