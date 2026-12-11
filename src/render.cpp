@@ -179,6 +179,42 @@ auto sample_at(const Row&              read_row,
     return u8(static_cast<rstd::uint8_t>((value + bias) / denominator));
 }
 
+void write_rgb_pixel(mut_ref<u8[]>& output, usize& dst, u8 y, u8 cb, u8 cr) noexcept {
+    const auto rgb = licolor::ycbcr601_full_range_to_rgb8(y, cb, cr);
+    output[dst++]  = rgb.red;
+    output[dst++]  = rgb.green;
+    output[dst++]  = rgb.blue;
+}
+
+struct Chroma {
+    unsigned cb;
+    unsigned cr;
+};
+
+template<unsigned Shift, typename Sample>
+void write_h2_row(slice<u8>     luma,
+                  usize         chroma_width,
+                  const Sample& sample,
+                  unsigned      even_bias,
+                  mut_ref<u8[]> output) noexcept {
+    constexpr unsigned odd_bias = 1u << (Shift - 1);
+    usize              x {}, dst {};
+    const auto         write = [&](unsigned cb, unsigned cr, unsigned bias) noexcept {
+        write_rgb_pixel(output, dst, luma[x++], u8((cb + bias) >> Shift), u8((cr + bias) >> Shift));
+    };
+
+    auto left = sample(usize());
+    // The outer pixels replicate the edge sample. Keep both interpolation axes unrounded.
+    write(4 * left.cb, 4 * left.cr, even_bias);
+    for (usize column(1); column < chroma_width; ++column) {
+        const auto right = sample(column);
+        write(3 * left.cb + right.cb, 3 * left.cr + right.cr, odd_bias);
+        write(left.cb + 3 * right.cb, left.cr + 3 * right.cr, even_bias);
+        left = right;
+    }
+    if (x < luma.len()) write(4 * left.cb, 4 * left.cr, odd_bias);
+}
+
 template<typename Rows>
 void write_420_row(const Rows&   rows,
                    size_t        chroma_height,
@@ -192,32 +228,27 @@ void write_420_row(const Rows&   rows,
     const auto cb_far  = rows(1, far_y);
     const auto cr_near = rows(2, near_y);
     const auto cr_far  = rows(2, far_y);
-
-    const auto blend = [](slice<u8> near, slice<u8> far, usize column) noexcept {
-        return 3u * near[column].to_primitive() + far[column].to_primitive();
+    const auto sample  = [&](usize column) noexcept {
+        return Chroma { 3u * cb_near[column].to_primitive() + cb_far[column].to_primitive(),
+                        3u * cr_near[column].to_primitive() + cr_far[column].to_primitive() };
     };
-    usize      x {}, dst {};
-    const auto write = [&](unsigned cb, unsigned cr) noexcept {
-        const auto rgb =
-            licolor::ycbcr601_full_range_to_rgb8(luma[x++], u8((cb + 8) >> 4), u8((cr + 8) >> 4));
-        output[dst++] = rgb.red;
-        output[dst++] = rgb.green;
-        output[dst++] = rgb.blue;
-    };
+    write_h2_row<4>(luma, cb_near.len(), sample, 8, output);
+}
 
-    auto left_cb = blend(cb_near, cb_far, usize());
-    auto left_cr = blend(cr_near, cr_far, usize());
-    // The outer pixels replicate the edge sample. Keep both interpolation axes unrounded.
-    write(4 * left_cb, 4 * left_cr);
-    for (usize column(1); column < cb_near.len(); ++column) {
-        auto right_cb = blend(cb_near, cb_far, column);
-        auto right_cr = blend(cr_near, cr_far, column);
-        write(3 * left_cb + right_cb, 3 * left_cr + right_cr);
-        write(left_cb + 3 * right_cb, left_cr + 3 * right_cr);
-        left_cb = right_cb;
-        left_cr = right_cr;
-    }
-    if (x < luma.len()) write(4 * left_cb, 4 * left_cr);
+void write_422_row(slice<u8>     luma,
+                   slice<u8>     cb,
+                   slice<u8>     cr,
+                   mut_ref<u8[]> output,
+                   bool          scaled) noexcept {
+    const auto sample = [&](usize column) noexcept {
+        return Chroma { cb[column].to_primitive(), cr[column].to_primitive() };
+    };
+    write_h2_row<2>(luma, cb.len(), sample, scaled ? 1u : 2u, output);
+}
+
+void write_444_row(slice<u8> luma, slice<u8> cb, slice<u8> cr, mut_ref<u8[]> output) noexcept {
+    for (usize x {}, dst {}; x < luma.len(); ++x)
+        write_rgb_pixel(output, dst, luma[x], cb[x], cr[x]);
 }
 
 template<typename Rows>
@@ -228,16 +259,27 @@ void write_color_row(const Frame&                                   frame,
                      mut_ref<u8[]>                                  destination,
                      const Rows&                                    rows,
                      bool                                           scaled) noexcept {
-    const auto color    = frame.header.color;
-    const auto fancy_2x = [&](const ComponentSamples& samples) {
-        return samples.upsampling == Upsampling::Interpolate && samples.h * 2 == frame.max_h &&
-               samples.v * 2 == frame.max_v;
-    };
-    if (! scaled && color == ColorModel::YCbCr &&
-        geometry[usize()].upsampling == Upsampling::Direct && fancy_2x(geometry[usize(1)]) &&
-        fancy_2x(geometry[usize(2)])) {
-        write_420_row(rows, geometry[usize(1)].height.to_primitive(), y, destination);
-        return;
+    const auto color = frame.header.color;
+    if (color == ColorModel::YCbCr && geometry[usize()].upsampling == Upsampling::Direct) {
+        const auto& cb = geometry[usize(1)];
+        const auto& cr = geometry[usize(2)];
+        if (cb.upsampling == Upsampling::Direct && cr.upsampling == Upsampling::Direct) {
+            write_444_row(rows(0, y), rows(1, y), rows(2, y), destination);
+            return;
+        }
+        const auto fancy_h2 = [&](const ComponentSamples& samples) {
+            return samples.upsampling == Upsampling::Interpolate && samples.h * 2 == frame.max_h;
+        };
+        if (fancy_h2(cb) && fancy_h2(cr)) {
+            if (cb.v == frame.max_v && cr.v == frame.max_v) {
+                write_422_row(rows(0, y), rows(1, y), rows(2, y), destination, scaled);
+                return;
+            }
+            if (! scaled && cb.v * 2 == frame.max_v && cr.v * 2 == frame.max_v) {
+                write_420_row(rows, cb.height.to_primitive(), y, destination);
+                return;
+            }
+        }
     }
     const auto ycck        = color == ColorModel::Ycck;
     const auto convert_ycc = color == ColorModel::YCbCr || ycck;

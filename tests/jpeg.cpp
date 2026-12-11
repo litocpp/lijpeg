@@ -281,6 +281,50 @@ TEST(Jpeg, FullSize420ChromaAtImageAndMcuEdges) {
     }
 }
 
+TEST(Jpeg, HorizontalTwofoldChromaRoundsAtFullAndHalfSize) {
+    struct Case {
+        unsigned  width;
+        slice<u8> full_tail, half_row;
+    };
+    // Exact RGB samples from the generic 4:2:2 interpolation before specialization.
+    const Case cases[] = {
+        { 13,
+          "\x80\x8b\x47\x80\x8e\x36\x80\x92\x26"_bytes,
+          "\x80\x6b\xee\x80\x6e\xde\x80\x74\xbc\x80\x7c\x97\x80\x84\x69\x80\x8c\x44\x80\x92\x22"_bytes },
+        { 12,
+          "\x80\x87\x5e\x80\x8b\x47\x80\x8d\x3d"_bytes,
+          "\x80\x6b\xee\x80\x6e\xde\x80\x74\xbc\x80\x7c\x97\x80\x84\x69\x80\x89\x54"_bytes },
+        { 4,
+          "\x80\x69\xf7\x80\x69\xf7\x80\x6d\xe3\x80\x6d\xe3"_bytes,
+          "\x80\x6b\xee\x80\x6b\xee"_bytes },
+    };
+    for (const auto& item : cases) {
+        auto jpeg = subsampled_frame(2, 1, "\x00\xe0\x0f"_bytes);
+        auto sof  = header_marker(jpeg.as_slice(), u8(0xc0));
+        ASSERT_TRUE(sof.is_some());
+        jpeg[*sof + usize(8)] = u8(item.width);
+
+        auto decoded = lijpeg::decode(jpeg.as_slice());
+        ASSERT_TRUE(decoded.is_ok());
+        auto       image = decoded.unwrap();
+        const auto full  = image.pixels.view().row(u32()).unwrap();
+        ASSERT_EQ(full.len(), usize(3 * item.width));
+        EXPECT_EQ(full.subslice(full.len() - item.full_tail.len(), item.full_tail.len()),
+                  item.full_tail);
+
+        auto opened = lijpeg::StreamDecoder::open(rstd::io::Cursor(jpeg.as_slice()));
+        ASSERT_TRUE(opened.is_ok());
+        auto decoder = opened.unwrap();
+        ASSERT_TRUE(decoder.set_scale(lijpeg::Scale::Half).is_ok());
+        EXPECT_EQ(decoder.output_info().width, u32((item.width + 1) / 2));
+        Vec<u8> line;
+        line.resize(item.half_row.len(), u8());
+        ASSERT_TRUE(decoder.read_row(line.deref_mut()).is_ok());
+        EXPECT_EQ(line.as_slice(), item.half_row);
+        EXPECT_TRUE(decoder.finish().is_ok());
+    }
+}
+
 TEST(Jpeg, AdobeRgbUsesRgbSamples) {
     compare_scans(jpeg_fixtures::rgb_baseline,
                   jpeg_fixtures::rgb_progressive,
