@@ -33,6 +33,11 @@ public:
 };
 
 class ScanReader {
+    struct AcBand {
+        unsigned start, end, quantum;
+        AcMask   mask;
+    };
+
     mut_ref<State>                       state_;
     EntropyReader                        input_;
     usize                                columns_, rows_, rows_read_ {};
@@ -49,15 +54,17 @@ class ScanReader {
     auto dc(Block& block, const ScanComponent& entry) -> bool;
     auto eob_run(unsigned length) -> bool;
     template<bool Indexed>
-    auto ac_first(Block& block, const ScanComponent& entry, AcMask& mask) -> bool;
+    auto ac_first(Block& block, const HuffmanTable& table, const AcBand& band, AcMask& mask)
+        -> bool;
     auto refine(rstd::int32_t& coefficient, unsigned quantum) -> bool;
     template<bool Indexed>
     auto refine_rest(Block& block, unsigned start, unsigned end, unsigned quantum, AcMask active)
         -> bool;
     template<bool Indexed>
-    auto ac_refine(Block& block, const ScanComponent& entry, AcMask& mask) -> bool;
-    auto read_block(Component& component, const ScanComponent& entry, usize x, usize y) -> bool;
-    auto read_mcu(usize x, usize y) -> bool;
+    auto ac_refine(Block& block, const HuffmanTable& table, const AcBand& band, AcMask& mask)
+        -> bool;
+    auto read_dc_block(Component& component, const ScanComponent& entry, usize x, usize y) -> bool;
+    auto read_dc_mcu(usize x, usize y) -> bool;
 
 public:
     ScanReader(const ScanReader&)                    = delete;

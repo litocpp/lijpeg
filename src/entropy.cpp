@@ -74,7 +74,23 @@ auto EntropyReader::refill(unsigned required) -> bool {
             error_ = Some(found.unwrap_err());
             return false;
         }
-        auto  bytes = found.unwrap();
+        auto bytes = found.unwrap();
+        if (bytes.len() >= usize(8) && remaining_ <= 56) {
+            array<u8, 8> group;
+            rstd::slice_::copy_from_slice(group.as_mut_slice(), bytes.subslice(usize(), usize(8)));
+            const auto packed     = u64::from_be_bytes(group).to_primitive();
+            const auto complement = ~packed;
+            // A zero byte in the complement marks a possible stuffed byte or marker.
+            if (((complement - 0x0101010101010101ull) & ~complement & 0x8080808080808080ull) == 0) {
+                const auto count = (64 - remaining_) / 8;
+                const auto bits  = 8 * count;
+                word_            = count == 8 ? packed : (word_ << bits) | (packed >> (64 - bits));
+                remaining_ += bits;
+                stuffed_ <<= count;
+                input_->consume(usize(count));
+                continue;
+            }
+        }
         usize consumed {};
         while (consumed < bytes.len() && remaining_ <= 56) {
             const auto value = bytes[consumed].to_primitive();
@@ -282,17 +298,17 @@ auto ScanReader::eob_run(unsigned length) -> bool {
 }
 
 template<bool Indexed>
-auto ScanReader::ac_first(Block& block, const ScanComponent& entry, AcMask& mask) -> bool {
+auto ScanReader::ac_first(Block& block, const HuffmanTable& table, const AcBand& band, AcMask& mask)
+    -> bool {
     if (eob_blocks_ != 0) {
         --eob_blocks_;
         return true;
     }
 
-    const auto quantum = 1u << state_->scan.al;
-    const auto end     = state_->scan.se;
-    for (auto index = state_->scan.ss; index <= end;) {
+    const auto end = band.end;
+    for (auto index = band.start; index <= end;) {
         unsigned symbol;
-        if (! input_.symbol(state_->tables[usize(1)][usize(entry.ac)], symbol)) return false;
+        if (! input_.symbol(table, symbol)) return false;
         auto zeros  = symbol >> 4;
         auto length = symbol & 15u;
         if (length == 0 && zeros == 15) {
@@ -308,7 +324,7 @@ auto ScanReader::ac_first(Block& block, const ScanComponent& entry, AcMask& mask
             rstd::int32_t value;
             if (! input_.magnitude(length, value) ||
                 ! assign_coefficient(block[usize(zigzag[usize(index)])],
-                                     rstd::int64_t(value) * quantum))
+                                     rstd::int64_t(value) * band.quantum))
                 return false;
             if constexpr (Indexed) mask |= AcMask(1) << index;
             ++index;
@@ -351,20 +367,20 @@ auto ScanReader::refine_rest(Block&   block,
 }
 
 template<bool Indexed>
-auto ScanReader::ac_refine(Block& block, const ScanComponent& entry, AcMask& mask) -> bool {
-    const auto quantum = 1u << state_->scan.al;
-    const auto end     = state_->scan.se;
-    auto       index   = state_->scan.ss;
+auto ScanReader::ac_refine(Block&              block,
+                           const HuffmanTable& table,
+                           const AcBand&       band,
+                           AcMask&             mask) -> bool {
+    const auto quantum = band.quantum;
+    const auto end     = band.end;
+    auto       index   = band.start;
     AcMask     active {};
-    if constexpr (Indexed) {
-        constexpr AcMask all = ~AcMask {};
-        active               = mask & (all << index) & (all >> (63 - end));
-    }
+    if constexpr (Indexed) active = mask & band.mask;
     if (eob_blocks_ != 0) return refine_rest<Indexed>(block, index, end, quantum, active);
 
     while (index <= end) {
         unsigned symbol;
-        if (! input_.symbol(state_->tables[usize(1)][usize(entry.ac)], symbol)) return false;
+        if (! input_.symbol(table, symbol)) return false;
         auto zeros  = symbol >> 4;
         auto length = symbol & 15u;
         if (length == 0 && zeros != 15) {
@@ -416,37 +432,27 @@ auto ScanReader::ac_refine(Block& block, const ScanComponent& entry, AcMask& mas
     return true;
 }
 
-auto ScanReader::read_block(Component& component, const ScanComponent& entry, usize x, usize y)
+auto ScanReader::read_dc_block(Component& component, const ScanComponent& entry, usize x, usize y)
     -> bool {
     auto index = y * component.block_stride + x;
     if (index >= component.blocks.len()) return false;
-    auto& block = component.blocks[index];
-    auto& scan  = state_->scan;
-    if (scan.ss == 0) return dc(block, entry);
-    auto& masks = state_->frame.ac_masks;
-    if (masks.is_empty()) {
-        AcMask unused {};
-        return scan.ah == 0 ? ac_first<false>(block, entry, unused)
-                            : ac_refine<false>(block, entry, unused);
-    }
-    auto& mask = masks[component.ac_mask_offset + index];
-    return scan.ah == 0 ? ac_first<true>(block, entry, mask) : ac_refine<true>(block, entry, mask);
+    return dc(component.blocks[index], entry);
 }
 
-auto ScanReader::read_mcu(usize x, usize y) -> bool {
+auto ScanReader::read_dc_mcu(usize x, usize y) -> bool {
     if (state_->scan.count == 1) {
         const auto& entry = state_->scan.components[usize(0)];
-        return read_block(state_->frame.components[usize(entry.index)], entry, x, y);
+        return read_dc_block(state_->frame.components[usize(entry.index)], entry, x, y);
     }
     for (unsigned index = 0; index < state_->scan.count; ++index) {
         const auto& entry     = state_->scan.components[usize(index)];
         auto&       component = state_->frame.components[usize(entry.index)];
         for (unsigned row = 0; row < component.v; ++row) {
             for (unsigned column = 0; column < component.h; ++column) {
-                if (! read_block(component,
-                                 entry,
-                                 x * usize(component.h) + usize(column),
-                                 y * usize(component.v) + usize(row)))
+                if (! read_dc_block(component,
+                                    entry,
+                                    x * usize(component.h) + usize(column),
+                                    y * usize(component.v) + usize(row)))
                     return false;
             }
         }
@@ -509,9 +515,40 @@ auto ScanReader::read_row() -> JpegResult<empty> {
             return read_sequential_mcu(x, row);
         });
     }
-    return decode_row([&](usize x, usize row) {
-        return read_mcu(x, row);
-    });
+    const auto& scan = state_->scan;
+    if (scan.ss == 0) {
+        return decode_row([&](usize x, usize row) {
+            return read_dc_mcu(x, row);
+        });
+    }
+
+    const auto&      entry     = scan.components[usize()];
+    auto&            component = state_->frame.components[usize(entry.index)];
+    auto&            masks     = state_->frame.ac_masks;
+    const auto&      table     = state_->tables[usize(1)][usize(entry.ac)];
+    constexpr AcMask all       = ~AcMask {};
+    const AcBand     band {
+        scan.ss, scan.se, 1u << scan.al, (all << scan.ss) & (all >> (63 - scan.se))
+    };
+    const auto decode_ac_row = [&]<bool Indexed, bool Refine>() {
+        return decode_row([&](usize x, usize row) {
+            const auto index = row * component.block_stride + x;
+            if (index >= component.blocks.len()) return false;
+            auto&  block = component.blocks[index];
+            AcMask unused {};
+            auto&  mask = Indexed ? masks[component.ac_mask_offset + index] : unused;
+            if constexpr (Refine)
+                return ac_refine<Indexed>(block, table, band, mask);
+            else
+                return ac_first<Indexed>(block, table, band, mask);
+        });
+    };
+    const auto indexed = ! masks.is_empty();
+    if (scan.ah == 0)
+        return indexed ? decode_ac_row.operator()<true, false>()
+                       : decode_ac_row.operator()<false, false>();
+    return indexed ? decode_ac_row.operator()<true, true>()
+                   : decode_ac_row.operator()<false, true>();
 }
 
 auto ScanReader::finish() -> JpegResult<empty> {

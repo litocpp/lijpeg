@@ -336,7 +336,8 @@ TEST(JpegStream, EntropyRefillPreservesScanBoundaryAndOffsets) {
 
     const auto pixel = jpeg_fixtures::gray_pixel;
     const auto eoi   = pixel.len() - usize(2);
-    for (auto extra : { "\x7f\x00\xa5"_bytes, "\xff\x00"_bytes }) {
+    for (auto extra :
+         { "\x7f\x00\xa5"_bytes, "\x7f\x00\xa5\x11\x22\x33\x44\x55"_bytes, "\xff\x00"_bytes }) {
         Vec<u8> bytes;
         bytes.extend_from_slice(pixel.subslice(usize(), eoi));
         bytes.extend_from_slice(extra);
