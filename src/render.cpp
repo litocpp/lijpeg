@@ -31,13 +31,13 @@ auto is_dc_only_progressive(const Frame& frame) noexcept -> bool {
 }
 
 template<unsigned Size>
-void reconstruct(const Component&        component,
-                 const ComponentSamples& geometry,
-                 slice<Block>            blocks,
-                 mut_ref<u8[]>           destination,
-                 usize                   first_block_row,
-                 usize                   block_rows,
-                 bool                    smooth = false) noexcept {
+void reconstruct_blocks(const Component&        component,
+                        const ComponentSamples& geometry,
+                        slice<Block>            blocks,
+                        mut_ref<u8[]>           destination,
+                        usize                   first_block_row,
+                        usize                   block_rows,
+                        bool                    smooth = false) noexcept {
     array<f64, 64>          coefficients;
     array<f64, Size * Size> samples;
     Block                   smoothed;
@@ -107,6 +107,41 @@ void reconstruct(const Component&        component,
             }
         }
     }
+}
+
+#if defined(__clang__) && defined(__linux__) && defined(__x86_64__)
+[[gnu::target("avx2,no-fma")]]
+void reconstruct_avx2(const Component&        component,
+                      const ComponentSamples& geometry,
+                      slice<Block>            blocks,
+                      mut_ref<u8[]>           destination,
+                      usize                   first_block_row,
+                      usize                   block_rows,
+                      bool                    smooth) noexcept {
+    [[clang::always_inline]] reconstruct_blocks<8>(
+        component, geometry, blocks, destination, first_block_row, block_rows, smooth);
+}
+#endif
+
+template<unsigned Size>
+void reconstruct(const Component&        component,
+                 const ComponentSamples& geometry,
+                 slice<Block>            blocks,
+                 mut_ref<u8[]>           destination,
+                 usize                   first_block_row,
+                 usize                   block_rows,
+                 bool                    smooth = false) noexcept {
+#if defined(__clang__) && defined(__linux__) && defined(__x86_64__)
+    if constexpr (Size == 8) {
+        if (__builtin_cpu_supports("avx2")) {
+            reconstruct_avx2(
+                component, geometry, blocks, destination, first_block_row, block_rows, smooth);
+            return;
+        }
+    }
+#endif
+    reconstruct_blocks<Size>(
+        component, geometry, blocks, destination, first_block_row, block_rows, smooth);
 }
 
 auto upsampling(const Frame& frame, const ComponentSamples& plane, unsigned block_size) noexcept
