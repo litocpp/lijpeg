@@ -385,7 +385,7 @@ inline void write_h2_row_impl(slice<u8>     luma,
         return Chroma { 3 * near.cb + far.cb, 3 * near.cr + far.cr };
     };
     if constexpr (has_color_row<slice<u8>>) {
-        constexpr size_t           batch_pairs = Avx2 ? 64 : 32;
+        constexpr size_t           batch_pairs = Avx2 ? 128 : 32;
         constexpr usize            batch(batch_pairs);
         array<u8, 2 * batch_pairs> blue, red;
         for (usize column(1); column < chroma_width;) {
