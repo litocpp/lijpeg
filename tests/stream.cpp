@@ -328,3 +328,85 @@ TEST(JpegStream, WorkingLimitCanIncludeDecoderState) {
     ASSERT_TRUE(decoder.reserve_working_bytes(usize(1024)).is_ok());
     EXPECT_TRUE(decoder.finish().is_ok());
 }
+
+TEST(JpegStream, BaselineMaterializationUsesRowStorageAndSeparateOutputAllocator) {
+    using rstd::alloc::BudgetAllocator;
+    using rstd::alloc::SharedAllocator;
+
+    const auto bytes = jpeg_fixtures::ycbcr420_restart;
+    Vec<u8>    extended;
+    extended.extend_from_slice(bytes);
+    usize sof {};
+    for (usize i(1); i < extended.len(); ++i)
+        if (extended[i - usize(1)] == u8(0xff) && extended[i] == u8(0xc0)) {
+            sof = i;
+            break;
+        }
+    ASSERT_NE(sof, usize());
+    extended[sof]  = u8(0xc1);
+    auto reference = lijpeg::decode(extended.as_slice());
+    ASSERT_TRUE(reference.is_ok());
+
+    auto slice = lijpeg::decode(bytes);
+    ASSERT_TRUE(slice.is_ok());
+    EXPECT_EQ(slice->pixels.bytes(), reference->pixels.bytes());
+
+    usize row_peak {};
+    for (auto reserve : { false, true }) {
+        auto work   = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+        auto output = BudgetAllocator<>::try_make(usize(4096)).unwrap();
+        {
+            usize position {};
+            auto  opened = lijpeg::StreamDecoder::open(
+                Fragmented { bytes, mut_ref<usize>::from_ref(position), usize(1) },
+                {},
+                usize(16 * 1024),
+                SharedAllocator::make(work.clone()));
+            ASSERT_TRUE(opened.is_ok());
+            auto decoder = opened.unwrap();
+            ASSERT_TRUE(decoder.supports_rows());
+            if (reserve) ASSERT_TRUE(decoder.reserve_working_bytes(usize()).is_ok());
+            auto decoded = rstd::move(decoder).decode(SharedAllocator::make(output.clone()));
+            ASSERT_TRUE(decoded.is_ok());
+            EXPECT_EQ(decoded->pixels.bytes(), reference->pixels.bytes());
+            EXPECT_EQ(position, bytes.len());
+            EXPECT_EQ(output.statistics().live_bytes, decoded->pixels.bytes().len());
+            if (reserve)
+                EXPECT_LT(row_peak, work.statistics().peak_bytes);
+            else
+                row_peak = work.statistics().peak_bytes;
+        }
+        EXPECT_EQ(work.statistics().live_bytes, usize());
+        EXPECT_EQ(output.statistics().live_bytes, usize());
+    }
+}
+
+TEST(JpegStream, BaselineMaterializationKeepsFullCoefficientLimitAndScanErrorPriority) {
+    const auto bytes             = jpeg_fixtures::ycbcr420_restart;
+    const auto coefficient_bytes = usize(2 * 2 * 6 * 64 * sizeof(rstd::int32_t));
+    const auto exact = lijpeg::DecodeLimits { .max_coefficient_bytes = coefficient_bytes };
+    EXPECT_TRUE(lijpeg::decode(bytes, exact).is_ok());
+    const auto smaller =
+        lijpeg::DecodeLimits { .max_coefficient_bytes = coefficient_bytes - usize(1) };
+    auto rejected = lijpeg::decode(bytes, smaller);
+    ASSERT_TRUE(rejected.is_err());
+    EXPECT_TRUE(rejected.unwrap_err().is_LimitExceeded());
+    usize position {};
+    auto  opened = stream(bytes, position, usize(1), smaller);
+    ASSERT_TRUE(opened.is_ok());
+    const auto after_header = position;
+    auto       decoder      = opened.unwrap();
+    auto       streamed     = rstd::move(decoder).decode();
+    ASSERT_TRUE(streamed.is_err());
+    EXPECT_TRUE(streamed.unwrap_err().is_LimitExceeded());
+    EXPECT_EQ(position, after_header);
+
+    const auto output_limit = lijpeg::DecodeLimits { .max_output_bytes = usize(1) };
+    auto       oversized    = lijpeg::decode(bytes, output_limit);
+    ASSERT_TRUE(oversized.is_err());
+    EXPECT_TRUE(oversized.unwrap_err().is_LimitExceeded());
+    const auto truncated = bytes.subslice(usize(), bytes.len() - usize(2));
+    auto       malformed = lijpeg::decode(truncated, output_limit);
+    ASSERT_TRUE(malformed.is_err());
+    EXPECT_TRUE(malformed.unwrap_err().is_UnexpectedEof());
+}

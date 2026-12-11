@@ -67,7 +67,7 @@ public:
     auto read_row(mut_ref<u8[]> output) -> JpegResult<empty>;
     // Verifies remaining scan data and markers through EOI in a row session.
     auto finish() -> JpegResult<empty>;
-    // Uses full-frame coefficient reconstruction with Scale::Full before reading rows.
+    // Materializes the frame at Scale::Full before any rows have been read.
     auto decode(rstd::alloc::SharedAllocator output = {}) && -> JpegResult<Image>;
 };
 } // namespace lijpeg

@@ -279,23 +279,29 @@ auto identify_color(State& state, usize offset) -> JpegResult<empty> {
     return Ok(empty {});
 }
 
+auto coefficient_blocks(const Frame& frame, const Component& component, bool row_storage) -> usize {
+    const auto rows =
+        row_storage ? usize(frame.count == 1 ? 1u : component.v) : component.padded_rows;
+    return component.block_stride * rows;
+}
+
+auto coefficients_fit(const Frame& frame, usize maximum, bool row_storage) -> bool {
+    for (unsigned i = 0; i < frame.count; ++i) {
+        const auto count = coefficient_blocks(frame, frame.components[usize(i)], row_storage);
+        if (count > maximum / usize(sizeof(Block))) return false;
+        maximum -= count * usize(sizeof(Block));
+    }
+    return true;
+}
+
 } // namespace
 
 auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage) -> JpegResult<empty> {
-    auto blocks = [&](const Component& component) {
-        auto rows =
-            row_storage ? usize(frame.count == 1 ? 1u : component.v) : component.padded_rows;
-        return component.block_stride * rows;
-    };
-    for (unsigned i = 0; i < frame.count; ++i) {
-        auto count = blocks(frame.components[usize(i)]);
-        if (count > maximum / usize(sizeof(Block))) return Err(Error::LimitExceeded());
-        maximum -= count * usize(sizeof(Block));
-    }
+    if (! coefficients_fit(frame, maximum, row_storage)) return Err(Error::LimitExceeded());
     for (unsigned i = 0; i < frame.count; ++i) {
         auto& component  = frame.components[usize(i)];
         component.blocks = DecodeBuffer<Block>(frame.working.clone());
-        auto count       = blocks(component);
+        auto count       = coefficient_blocks(frame, component, row_storage);
         if (component.blocks.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
         component.blocks.resize(count, Block {});
         for (usize k {}; k < usize(64); ++k) component.progression[k] = -1;
@@ -422,7 +428,14 @@ auto decode_frame(State&          state,
                   DecodeLimits    limits,
                   Option<usize>   max_working_bytes,
                   SharedAllocator output) -> JpegResult<Image> {
-    auto&      frame          = state.frame;
+    auto& frame = state.frame;
+    if (max_working_bytes.is_none() && frame.mcu_rows > usize(1) &&
+        ScanReader::supports_rows(state)) {
+        // Full decode still applies the coefficient limit to the full-frame layout.
+        if (! coefficients_fit(frame, limits.max_coefficient_bytes, false))
+            return Err(Error::LimitExceeded());
+        return decode_baseline_rows(state, input, limits, rstd::move(output));
+    }
     const auto working_budget = max_working_bytes.unwrap_or(usize::MAX);
     auto       allocated      = allocate_coefficients(
         frame, rstd::min(limits.max_coefficient_bytes, working_budget - input.buffer_bytes()));
