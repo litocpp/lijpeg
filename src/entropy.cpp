@@ -184,9 +184,9 @@ auto EntropyReader::bits(unsigned length, unsigned& value) -> bool {
 auto EntropyReader::magnitude(unsigned length, rstd::int32_t& value) -> bool {
     unsigned raw;
     if (! bits(length, raw)) return false;
-    value = static_cast<rstd::int32_t>(raw);
-    if (length != 0 && raw < (1u << (length - 1)))
-        value -= static_cast<rstd::int32_t>((1u << length) - 1);
+    const auto range = 1u << length;
+    const auto bias  = raw * 2 < range ? range - 1 : 0;
+    value            = static_cast<rstd::int32_t>(raw) - static_cast<rstd::int32_t>(bias);
     return true;
 }
 
