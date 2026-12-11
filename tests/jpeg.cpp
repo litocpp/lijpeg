@@ -230,6 +230,57 @@ TEST(Jpeg, ColorSamplingAndScanLayouts) {
                   Rgb8);
 }
 
+TEST(Jpeg, FullSize420ChromaAtImageAndMcuEdges) {
+    struct SizeCase {
+        unsigned  width, height;
+        slice<u8> top_right, bottom_left_of_edge, bottom_right, above_bottom_right;
+    };
+    // Exact RGB samples from the generic 4:2:0 interpolation before specialization.
+    const SizeCase sizes[] = {
+        { 25,
+          23,
+          "\x4d\x79\x82"_bytes,
+          "\x6d\x44\x4c"_bytes,
+          "\xba\xb8\x88"_bytes,
+          "\x92\xb3\x6e"_bytes },
+        { 24,
+          22,
+          "\x84\x5d\x78"_bytes,
+          "\x7c\x8e\x78"_bytes,
+          "\xaa\xda\xb2"_bytes,
+          "\xb1\xe0\xc0"_bytes },
+    };
+    for (const auto& size : sizes) {
+        auto jpeg = copy_bytes(jpeg_fixtures::ycbcr420_restart);
+        auto sof  = header_marker(jpeg.as_slice(), u8(0xc0));
+        ASSERT_TRUE(sof.is_some());
+        // Crop within the same MCU grid to exercise even and odd chroma edges.
+        jpeg[*sof + usize(6)] = u8(size.height);
+        jpeg[*sof + usize(8)] = u8(size.width);
+        auto decoded          = lijpeg::decode(jpeg.as_slice());
+        ASSERT_TRUE(decoded.is_ok());
+        auto       image  = decoded.unwrap();
+        const auto pixels = image.pixels.view();
+        ASSERT_EQ(pixels.width, u32(size.width));
+        ASSERT_EQ(pixels.height, u32(size.height));
+        ASSERT_TRUE(pixels.format == licolor::PixelFormat::Rgb8);
+        auto rgb = [&](unsigned x, unsigned y) {
+            return pixels.bytes.subslice(usize(y) * pixels.stride + usize(x) * usize(3), usize(3));
+        };
+        EXPECT_EQ(rgb(0, 0), "\x00\x40\x59"_bytes);
+        EXPECT_EQ(rgb(1, 0), "\x12\x4f\x62"_bytes);
+        EXPECT_EQ(rgb(2, 0), "\x38\x61\x65"_bytes);
+        EXPECT_EQ(rgb(0, 1), "\x16\x60\x79"_bytes);
+        EXPECT_EQ(rgb(0, 2), "\x37\x87\xa0"_bytes);
+        EXPECT_EQ(rgb(15, 15), "\x98\xa0\xce"_bytes);
+        EXPECT_EQ(rgb(16, 16), "\x8b\x9e\xc6"_bytes);
+        EXPECT_EQ(rgb(size.width - 1, 0), size.top_right);
+        EXPECT_EQ(rgb(size.width - 2, size.height - 1), size.bottom_left_of_edge);
+        EXPECT_EQ(rgb(size.width - 1, size.height - 1), size.bottom_right);
+        EXPECT_EQ(rgb(size.width - 1, size.height - 2), size.above_bottom_right);
+    }
+}
+
 TEST(Jpeg, AdobeRgbUsesRgbSamples) {
     compare_scans(jpeg_fixtures::rgb_baseline,
                   jpeg_fixtures::rgb_progressive,

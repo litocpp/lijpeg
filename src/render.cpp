@@ -180,6 +180,47 @@ auto sample_at(const Row&              read_row,
 }
 
 template<typename Rows>
+void write_420_row(const Rows&   rows,
+                   size_t        chroma_height,
+                   size_t        y,
+                   mut_ref<u8[]> output) noexcept {
+    const auto near_y = y / 2;
+    const auto far_y =
+        y % 2 != 0 ? rstd::min(near_y + 1, chroma_height - 1) : near_y - (near_y != 0);
+    const auto luma    = rows(0, y);
+    const auto cb_near = rows(1, near_y);
+    const auto cb_far  = rows(1, far_y);
+    const auto cr_near = rows(2, near_y);
+    const auto cr_far  = rows(2, far_y);
+
+    const auto blend = [](slice<u8> near, slice<u8> far, usize column) noexcept {
+        return 3u * near[column].to_primitive() + far[column].to_primitive();
+    };
+    usize      x {}, dst {};
+    const auto write = [&](unsigned cb, unsigned cr) noexcept {
+        const auto rgb =
+            licolor::ycbcr601_full_range_to_rgb8(luma[x++], u8((cb + 8) >> 4), u8((cr + 8) >> 4));
+        output[dst++] = rgb.red;
+        output[dst++] = rgb.green;
+        output[dst++] = rgb.blue;
+    };
+
+    auto left_cb = blend(cb_near, cb_far, usize());
+    auto left_cr = blend(cr_near, cr_far, usize());
+    // The outer pixels replicate the edge sample. Keep both interpolation axes unrounded.
+    write(4 * left_cb, 4 * left_cr);
+    for (usize column(1); column < cb_near.len(); ++column) {
+        auto right_cb = blend(cb_near, cb_far, column);
+        auto right_cr = blend(cr_near, cr_far, column);
+        write(3 * left_cb + right_cb, 3 * left_cr + right_cr);
+        write(left_cb + 3 * right_cb, left_cr + 3 * right_cr);
+        left_cb = right_cb;
+        left_cr = right_cr;
+    }
+    if (x < luma.len()) write(4 * left_cb, 4 * left_cr);
+}
+
+template<typename Rows>
 void write_color_row(const Frame&                                   frame,
                      const array<ComponentSamples, max_components>& geometry,
                      u32                                            width,
@@ -187,7 +228,17 @@ void write_color_row(const Frame&                                   frame,
                      mut_ref<u8[]>                                  destination,
                      const Rows&                                    rows,
                      bool                                           scaled) noexcept {
-    const auto color       = frame.header.color;
+    const auto color    = frame.header.color;
+    const auto fancy_2x = [&](const ComponentSamples& samples) {
+        return samples.upsampling == Upsampling::Interpolate && samples.h * 2 == frame.max_h &&
+               samples.v * 2 == frame.max_v;
+    };
+    if (! scaled && color == ColorModel::YCbCr &&
+        geometry[usize()].upsampling == Upsampling::Direct && fancy_2x(geometry[usize(1)]) &&
+        fancy_2x(geometry[usize(2)])) {
+        write_420_row(rows, geometry[usize(1)].height.to_primitive(), y, destination);
+        return;
+    }
     const auto ycck        = color == ColorModel::Ycck;
     const auto convert_ycc = color == ColorModel::YCbCr || ycck;
     for (size_t x = 0; x < width.to_primitive(); ++x) {
@@ -306,14 +357,19 @@ void BandRenderer::render_row(const Frame& frame, usize y, mut_ref<u8[]> output)
     write_color_row(frame, samples_, width_, y.to_primitive(), output, row_at, scaled_);
 }
 
+auto make_pixel_buffer(const Header& header, usize max_bytes, SharedAllocator output)
+    -> JpegResult<licolor::PixelBuffer> {
+    auto allocated = licolor::PixelBuffer::make(
+        header.width, header.height, header.pixel_format(), max_bytes, rstd::move(output));
+    if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
+    return Ok(allocated.unwrap());
+}
+
 auto render(const Frame& frame, usize max_output, usize max_working_bytes, SharedAllocator output)
     -> JpegResult<licolor::PixelBuffer> {
-    auto allocated = licolor::PixelBuffer::make(frame.header.width,
-                                                frame.header.height,
-                                                frame.header.pixel_format(),
-                                                rstd::min(max_output, max_working_bytes),
-                                                rstd::move(output));
-    if (allocated.is_err()) return Err(map_pixel_error(allocated.unwrap_err()));
+    auto allocated = make_pixel_buffer(
+        frame.header, rstd::min(max_output, max_working_bytes), rstd::move(output));
+    if (allocated.is_err()) return Err(allocated.unwrap_err());
     auto pixels = allocated.unwrap();
     max_working_bytes -= pixels.bytes().len();
     const auto smooth = is_dc_only_progressive(frame);
