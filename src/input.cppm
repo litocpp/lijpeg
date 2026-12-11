@@ -31,7 +31,12 @@ public:
     auto set_buffer_limit(usize limit) noexcept -> JpegResult<empty>;
     auto peek(usize ahead = {}) -> JpegResult<u8>;
     void consume(usize count) noexcept;
-    // The view is valid until the next read.
+    // Already available bytes, valid until the next read.
+    [[gnu::always_inline]]
+    inline auto buffered_window() const noexcept -> slice<u8> {
+        if (reader_.is_none()) return bytes_.subslice(position_, bytes_.len() - position_);
+        return buffer_.as_slice().subslice(begin_, end_ - begin_);
+    }
     auto window(usize minimum) -> JpegResult<slice<u8>>;
     auto take(usize count) -> JpegResult<slice<u8>>;
     auto discard(usize count) -> JpegResult<empty>;

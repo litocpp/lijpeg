@@ -69,12 +69,15 @@ auto EntropyReader::peek(usize ahead, unsigned& value) -> bool {
 
 auto EntropyReader::refill(unsigned required) -> bool {
     while (remaining_ < required) {
-        auto found = input_->window(usize(1));
-        if (found.is_err()) {
-            error_ = Some(found.unwrap_err());
-            return false;
+        auto bytes = input_->buffered_window();
+        if (bytes.is_empty()) {
+            auto found = input_->window(usize(1));
+            if (found.is_err()) {
+                error_ = Some(found.unwrap_err());
+                return false;
+            }
+            bytes = found.unwrap();
         }
-        auto bytes = found.unwrap();
         if (bytes.len() >= usize(8) && remaining_ <= 56) {
             array<u8, 8> group;
             rstd::slice_::copy_from_slice(group.as_mut_slice(), bytes.subslice(usize(), usize(8)));
