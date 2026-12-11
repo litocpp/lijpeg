@@ -446,6 +446,34 @@ TEST(Jpeg, RejectsInvalidSequentialAcSymbolsAtEveryScale) {
     }
 }
 
+TEST(Jpeg, HuffmanPrefixPagesPreserveUncachedSuffixes) {
+    const auto frame = [](slice<u8> counts, slice<u8> symbols, slice<u8> entropy) {
+        auto bytes = copy_bytes("\xff\xd8"_bytes);
+        append_quantizer(bytes, 8);
+        append_segment(bytes, 0xc0, "\x08\x00\x08\x00\x30\x01\x01\x11\x00"_bytes);
+        append_table(bytes, 0x00, "\x01"_bytes, "\x00"_bytes);
+        append_table(bytes, 0x10, counts, symbols);
+        append_segment(bytes, 0xda, "\x01\x01\x00\x00\x3f\x00"_bytes);
+        bytes.extend_from_slice(entropy);
+        append_end(bytes);
+        return lijpeg::decode(bytes.as_slice());
+    };
+
+    auto reference = frame(
+        "\x01\x00\x00\x05"_bytes, "\x00\x01\x11\x21\x31\x41"_bytes, "\x11\x26\x54\xb9\x97"_bytes);
+    ASSERT_TRUE(reference.is_ok());
+
+    // The eight-bit AC codes used by these blocks span five distinct six-bit prefixes.
+    auto paged =
+        frame("\x00\x00\x00\x00\x00\x00\x00\x12"_bytes,
+              "\x00\x02\x03\x04\x01\x05\x06\x07\x11\x08\x09\x0a\x21\x12\x13\x14\x31\x41"_bytes,
+              "\x00\x01\x20\x00\x88\x00\x32\x00\x10\x80\x04\x60\x1f"_bytes);
+    ASSERT_TRUE(paged.is_ok());
+    const auto paged_image     = paged.unwrap();
+    const auto reference_image = reference.unwrap();
+    EXPECT_EQ(paged_image.pixels.bytes(), reference_image.pixels.bytes());
+}
+
 TEST(Jpeg, RejectsWrongRestartAndTruncation) {
     auto bytes = copy_bytes(jpeg_fixtures::ycbcr420_restart);
     auto sop   = header_marker(bytes.as_slice(), u8(0xda));

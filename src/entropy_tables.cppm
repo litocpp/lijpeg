@@ -9,24 +9,53 @@ namespace lijpeg
 class HuffmanTable {
     using Codebook                       = licompto::CanonicalHuffman<256>;
     static constexpr unsigned cache_bits = 6;
+    static constexpr unsigned page_count = 4;
+    static constexpr unsigned page_base  = 10u << 8;
+    static constexpr unsigned tagged     = 1u << 14;
+    static constexpr unsigned long_code  = 9u << 8;
 
-    Codebook                             codes_;
-    mutable array<u16, 1u << cache_bits> cache_ {};
+    Codebook codes_;
+    // A primary entry is a short code, a long-code sentinel, a page index, or a suffix-tagged code.
+    mutable array<u16, 1u << cache_bits>     cache_ {};
+    mutable array<array<u16, 4>, page_count> pages_ {};
+    mutable unsigned                         pages_used_ {};
+
+    auto short_code(unsigned prefix, unsigned start, unsigned end) const noexcept -> unsigned {
+        const auto limit = rstd::min(end, codes_.max_length());
+        for (unsigned bits = start; bits <= limit; ++bits) {
+            auto value = codes_.lookup(bits, prefix >> (lookahead - bits));
+            if (value.is_some()) return (bits << 8) | value.unwrap().to_primitive();
+        }
+        return long_code;
+    }
 
     [[gnu::noinline]]
-    auto cache_prefix(unsigned prefix, usize index, unsigned start) const noexcept -> unsigned {
-        unsigned length = lookahead + 1;
-        unsigned symbol = 0;
-        for (unsigned bits = start; bits <= lookahead && bits <= codes_.max_length(); ++bits) {
-            auto value = codes_.lookup(bits, prefix >> (lookahead - bits));
-            if (value.is_some()) {
-                length = bits;
-                symbol = value.unwrap().to_primitive();
-                break;
+    auto cache_prefix(unsigned prefix, usize index, unsigned previous) const noexcept -> unsigned {
+        if (previous == 0) {
+            auto entry = short_code(prefix, 1, cache_bits);
+            if (entry != long_code || codes_.max_length() <= cache_bits) {
+                cache_[index] = u16(entry);
+                return entry;
+            }
+            if (pages_used_ < page_count) {
+                auto& page           = pages_[usize(pages_used_)];
+                bool  has_short_code = false;
+                for (unsigned i = 0; i < 4; ++i) {
+                    const auto code = short_code((prefix & ~3u) | i, cache_bits + 1, lookahead);
+                    page[usize(i)]  = u16(code);
+                    has_short_code |= code != long_code;
+                }
+                if (! has_short_code) {
+                    cache_[index] = u16(long_code);
+                    return long_code;
+                }
+                cache_[index] = u16(page_base + pages_used_++);
+                return page[usize(prefix & 3u)].to_primitive();
             }
         }
-        const auto entry = ((prefix & 3u) << 12) | (length << 8) | symbol;
-        cache_[index]    = u16(entry);
+
+        const auto entry = short_code(prefix, cache_bits + 1, lookahead);
+        cache_[index]    = u16(tagged | ((prefix & 3u) << 12) | entry);
         return entry;
     }
 
@@ -51,12 +80,13 @@ public:
     }
     [[gnu::always_inline]]
     inline auto lookup_prefix(unsigned prefix) const noexcept -> Prefix {
-        const auto index  = usize(prefix >> (lookahead - cache_bits));
-        unsigned   entry  = cache_[index].to_primitive();
-        const auto length = (entry >> 8) & 15u;
-        // Codes that fit in the cache index are independent of the two suffix bits.
-        if (length == 0 || (length > cache_bits && (entry >> 12) != (prefix & 3u)))
-            entry = cache_prefix(prefix, index, length == 0 ? 1u : cache_bits + 1);
+        const auto index = usize(prefix >> (lookahead - cache_bits));
+        unsigned   entry = cache_[index].to_primitive();
+        if (entry >= page_base && entry < page_base + page_count) {
+            entry = pages_[usize(entry - page_base)][usize(prefix & 3u)].to_primitive();
+        } else if (entry == 0 || (entry >= tagged && ((entry >> 12) & 3u) != (prefix & 3u))) {
+            entry = cache_prefix(prefix, index, entry);
+        }
         return { (entry >> 8) & 15u, entry & 255u };
     }
 };

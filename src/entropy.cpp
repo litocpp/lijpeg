@@ -167,6 +167,7 @@ auto EntropyReader::magnitude(unsigned length, rstd::int32_t& value) -> bool {
     return true;
 }
 
+[[gnu::always_inline]]
 auto EntropyReader::symbol(const HuffmanTable& table, unsigned& symbol) -> bool {
     unsigned code   = 0;
     unsigned length = 0;
@@ -219,6 +220,7 @@ auto EntropyReader::finish() -> bool {
     return discard_padding() && peek(usize(), value) && value == 0xff;
 }
 
+[[gnu::always_inline]]
 auto ScanReader::read_sequential_block(Block&              block,
                                        const HuffmanTable& dc_table,
                                        const HuffmanTable& ac_table,
