@@ -1,3 +1,6 @@
 /build
 /.lito
+/benches/.lito/
+/benches/build/
+/benches/data/
 lito.lock
