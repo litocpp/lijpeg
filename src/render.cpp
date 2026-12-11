@@ -30,6 +30,26 @@ auto is_dc_only_progressive(const Frame& frame) noexcept -> bool {
     return true;
 }
 
+template<typename Value>
+constexpr auto has_dc_inverse() noexcept -> bool {
+    using namespace liffto;
+    return requires(Value dc) { inverse_dct_8x8_dc(dc); };
+}
+
+template<typename Value>
+auto dc_only_sample(Value dc) noexcept -> u8 {
+    using namespace liffto;
+    return to_sample(inverse_dct_8x8_dc(dc).to_primitive());
+}
+
+auto has_only_dc(const Block& block) noexcept -> bool {
+    if (block[usize(1)] != 0 || block[usize(8)] != 0) return false;
+    using Coefficients = rstd::int32_t __attribute__((ext_vector_type(64)));
+    auto coefficients  = rstd::mem::transmute<Coefficients>(block);
+    [[unsafe]] { coefficients[0] = 0; }
+    return __builtin_reduce_or(coefficients) == 0;
+}
+
 template<unsigned Size>
 void reconstruct_blocks(const Component&        component,
                         const ComponentSamples& geometry,
@@ -56,6 +76,22 @@ void reconstruct_blocks(const Component&        component,
             }
             const auto& block =
                 Size == 8 && smooth ? smoothed : blocks[block_y * component.block_stride + block_x];
+            const auto left    = block_x.to_primitive() * Size;
+            const auto columns = rstd::min(width - left, size_t(Size));
+            if constexpr (Size == 8 && has_dc_inverse<f64>()) {
+                if (has_only_dc(block)) {
+                    const auto dc     = f64(static_cast<double>(block[usize()]) *
+                                            component.quantization[usize()].to_primitive());
+                    const auto value  = dc_only_sample(dc);
+                    const auto pixels = rstd::simd::Simd<u8, 8>::splat(value).to_array();
+                    for (size_t y = 0; y < rows; ++y) {
+                        rstd::slice_::copy_from_slice(
+                            destination.subslice(usize((top + y) * width + left), usize(columns)),
+                            pixels.as_slice().subslice(usize(), usize(columns)));
+                    }
+                    continue;
+                }
+            }
             const auto used_coefficients = Size == 1 ? usize(1) : usize(64);
             for (usize k {}; k < used_coefficients; ++k) {
                 coefficients[k] =
@@ -66,8 +102,6 @@ void reconstruct_blocks(const Component&        component,
             else
                 liffto::inverse_dct_8x8_reduced<Size>(coefficients, samples);
 
-            const auto left    = block_x.to_primitive() * Size;
-            const auto columns = rstd::min(width - left, size_t(Size));
             if constexpr (Size == 8) {
                 if (rows == 8 && columns == 8) {
                     using Samples  = double __attribute__((ext_vector_type(8)));
