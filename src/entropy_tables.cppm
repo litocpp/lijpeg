@@ -41,8 +41,12 @@ public:
     HuffmanTable() = default;
     explicit HuffmanTable(Codebook codes): codes_(rstd::move(codes)) {}
 
-    auto max_length() const noexcept -> unsigned { return codes_.max_length(); }
-    auto lookup(unsigned length, unsigned code) const noexcept -> Option<u32> {
+    [[gnu::always_inline]]
+    inline auto max_length() const noexcept -> unsigned {
+        return codes_.max_length();
+    }
+    [[gnu::always_inline]]
+    inline auto lookup(unsigned length, unsigned code) const noexcept -> Option<u32> {
         return codes_.lookup(length, code);
     }
     [[gnu::always_inline]]

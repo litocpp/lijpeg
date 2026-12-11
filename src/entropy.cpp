@@ -170,6 +170,7 @@ auto EntropyReader::magnitude(unsigned length, rstd::int32_t& value) -> bool {
 auto EntropyReader::symbol(const HuffmanTable& table, unsigned& symbol) -> bool {
     unsigned code   = 0;
     unsigned length = 0;
+    unsigned limit;
     if (remaining_ == 0 && ! refill(1)) return false;
     if (remaining_ >= HuffmanTable::lookahead) {
         const auto bits   = leading(HuffmanTable::lookahead);
@@ -179,11 +180,14 @@ auto EntropyReader::symbol(const HuffmanTable& table, unsigned& symbol) -> bool 
             symbol = prefix.symbol;
             return true;
         }
-        length = rstd::min(HuffmanTable::lookahead, table.max_length());
+        limit  = table.max_length();
+        length = rstd::min(HuffmanTable::lookahead, limit);
         code   = bits >> (HuffmanTable::lookahead - length);
         remaining_ -= length;
+    } else {
+        limit = table.max_length();
     }
-    while (length < table.max_length()) {
+    while (length < limit) {
         unsigned digit;
         if (! bit(digit)) return false;
         code       = (code << 1) | digit;
