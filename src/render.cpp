@@ -192,6 +192,21 @@ struct Chroma {
     unsigned cr;
 };
 
+template<typename Plane>
+constexpr bool has_color_row = requires(Plane plane, mut_ref<u8[]> output) {
+    licolor::ycbcr601_full_range_to_rgb8(plane, plane, plane, output);
+};
+
+template<typename Plane>
+void write_color_samples(Plane luma, Plane cb, Plane cr, mut_ref<u8[]> output) noexcept {
+    if constexpr (has_color_row<Plane>) {
+        (void)licolor::ycbcr601_full_range_to_rgb8(luma, cb, cr, output).unwrap();
+    } else {
+        for (usize x {}, dst {}; x < luma.len(); ++x)
+            write_rgb_pixel(output, dst, luma[x], cb[x], cr[x]);
+    }
+}
+
 template<unsigned Shift, typename Sample>
 void write_h2_row(slice<u8>     luma,
                   usize         chroma_width,
@@ -207,11 +222,43 @@ void write_h2_row(slice<u8>     luma,
     auto left = sample(usize());
     // The outer pixels replicate the edge sample. Keep both interpolation axes unrounded.
     write(4 * left.cb, 4 * left.cr, even_bias);
-    for (usize column(1); column < chroma_width; ++column) {
-        const auto right = sample(column);
-        write(3 * left.cb + right.cb, 3 * left.cr + right.cr, odd_bias);
-        write(left.cb + 3 * right.cb, left.cr + 3 * right.cr, even_bias);
-        left = right;
+    const auto interpolate = [](Chroma near, Chroma far) noexcept {
+        return Chroma { 3 * near.cb + far.cb, 3 * near.cr + far.cr };
+    };
+    if constexpr (has_color_row<slice<u8>>) {
+        constexpr usize batch(32);
+        array<u8, 64>   blue, red;
+        for (usize column(1); column < chroma_width;) {
+            const auto pairs = rstd::min(batch, chroma_width - column);
+            for (usize pair {}; pair < pairs; ++pair) {
+                const auto right      = sample(column + pair);
+                const auto odd        = interpolate(left, right);
+                const auto even       = interpolate(right, left);
+                const auto slot       = pair * usize(2);
+                blue[slot]            = u8((odd.cb + odd_bias) >> Shift);
+                blue[slot + usize(1)] = u8((even.cb + even_bias) >> Shift);
+                red[slot]             = u8((odd.cr + odd_bias) >> Shift);
+                red[slot + usize(1)]  = u8((even.cr + even_bias) >> Shift);
+                left                  = right;
+            }
+            const auto length = pairs * usize(2);
+            write_color_samples(luma.subslice(x, length),
+                                blue.as_slice().subslice(usize(), length),
+                                red.as_slice().subslice(usize(), length),
+                                output.subslice(dst, length * usize(3)));
+            column += pairs;
+            x += length;
+            dst += length * usize(3);
+        }
+    } else {
+        for (usize column(1); column < chroma_width; ++column) {
+            const auto right = sample(column);
+            const auto odd   = interpolate(left, right);
+            const auto even  = interpolate(right, left);
+            write(odd.cb, odd.cr, odd_bias);
+            write(even.cb, even.cr, even_bias);
+            left = right;
+        }
     }
     if (x < luma.len()) write(4 * left.cb, 4 * left.cr, odd_bias);
 }
@@ -249,11 +296,6 @@ void write_422_row(slice<u8>     luma,
     write_h2_row<2>(luma, cb.len(), sample, scaled ? 1u : 2u, output);
 }
 
-void write_444_row(slice<u8> luma, slice<u8> cb, slice<u8> cr, mut_ref<u8[]> output) noexcept {
-    for (usize x {}, dst {}; x < luma.len(); ++x)
-        write_rgb_pixel(output, dst, luma[x], cb[x], cr[x]);
-}
-
 template<typename Rows>
 void write_color_row(const Frame&                                   frame,
                      const array<ComponentSamples, max_components>& geometry,
@@ -267,7 +309,7 @@ void write_color_row(const Frame&                                   frame,
         const auto& cb = geometry[usize(1)];
         const auto& cr = geometry[usize(2)];
         if (cb.upsampling == Upsampling::Direct && cr.upsampling == Upsampling::Direct) {
-            write_444_row(rows(0, y), rows(1, y), rows(2, y), destination);
+            write_color_samples(rows(0, y), rows(1, y), rows(2, y), destination);
             return;
         }
         const auto fancy_h2 = [&](const ComponentSamples& samples) {

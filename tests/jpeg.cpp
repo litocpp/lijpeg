@@ -334,6 +334,32 @@ TEST(Jpeg, AdobeRgbUsesRgbSamples) {
                   licolor::PixelFormat::Rgb8);
 }
 
+TEST(Jpeg, HorizontalChromaAcrossOutputBatches) {
+    for (unsigned width : { 65u, 66u, 67u }) {
+        auto jpeg = copy_bytes("\xff\xd8"_bytes);
+        append_quantizer(jpeg, 8);
+        auto frame =
+            copy_bytes("\x08\x00\x05\x00\x43\x03\x01\x21\x00\x02\x11\x00\x03\x11\x00"_bytes);
+        frame[usize(4)] = u8(width);
+        append_segment(jpeg, 0xc0, frame.as_slice());
+        append_table(jpeg, 0x00, "\x00\x02"_bytes, "\x00\x02"_bytes);
+        append_table(jpeg, 0x10, "\x01"_bytes, "\x00"_bytes);
+        append_segment(jpeg, 0xda, "\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00"_bytes);
+        // The Cb DC samples alternate between 128 and 130 across MCU columns.
+        jpeg.extend_from_slice("\x00\x00\x18\x00\x50\x01\x80\x05\x0f"_bytes);
+        append_end(jpeg);
+
+        auto decoded = lijpeg::decode(jpeg.as_slice());
+        ASSERT_TRUE(decoded.is_ok());
+        auto       image  = decoded.unwrap();
+        const auto row    = image.pixels.view().row(u32()).unwrap();
+        const auto tail   = "\x80\x7f\x84\x80\x7f\x84\x80\x80\x82\x80\x80\x80\x80\x80\x80"_bytes;
+        const auto length = usize((width - 62) * 3);
+        ASSERT_EQ(row.len(), usize(width * 3));
+        EXPECT_EQ(row.subslice(usize(62 * 3), length), tail.subslice(usize(), length));
+    }
+}
+
 TEST(Jpeg, RejectsInvalidHuffmanAndProgressiveHeaders) {
     auto data   = copy_bytes(jpeg_fixtures::ycbcr420_restart);
     auto marker = header_marker(data.as_slice(), u8(0xc4));
