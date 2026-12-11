@@ -179,7 +179,8 @@ auto sample_at(const Row&              read_row,
     return u8(static_cast<rstd::uint8_t>((value + bias) / denominator));
 }
 
-void write_rgb_pixel(mut_ref<u8[]>& output, usize& dst, u8 y, u8 cb, u8 cr) noexcept {
+[[gnu::always_inline]]
+inline void write_rgb_pixel(mut_ref<u8[]>& output, usize& dst, u8 y, u8 cb, u8 cr) noexcept {
     const auto rgb = licolor::ycbcr601_full_range_to_rgb8(y, cb, cr);
     output[dst++]  = rgb.red;
     output[dst++]  = rgb.green;
@@ -228,10 +229,12 @@ void write_420_row(const Rows&   rows,
     const auto cb_far  = rows(1, far_y);
     const auto cr_near = rows(2, near_y);
     const auto cr_far  = rows(2, far_y);
-    const auto sample  = [&](usize column) noexcept {
-        return Chroma { 3u * cb_near[column].to_primitive() + cb_far[column].to_primitive(),
-                        3u * cr_near[column].to_primitive() + cr_far[column].to_primitive() };
-    };
+    const auto sample =
+        [&] [[gnu::always_inline]]
+        (usize column) noexcept {
+            return Chroma { 3u * cb_near[column].to_primitive() + cb_far[column].to_primitive(),
+                            3u * cr_near[column].to_primitive() + cr_far[column].to_primitive() };
+        };
     write_h2_row<4>(luma, cb_near.len(), sample, 8, output);
 }
 
