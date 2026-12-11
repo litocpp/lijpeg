@@ -27,7 +27,8 @@ public:
     auto bit(unsigned& value) -> bool;
     auto bits(unsigned length, unsigned& value) -> bool;
     auto magnitude(unsigned length, rstd::int32_t& value) -> bool;
-    auto symbol(const HuffmanTable& table, unsigned& symbol) -> bool;
+    template<typename Table>
+    auto symbol(const Table& table, unsigned& symbol) -> bool;
     auto restart(unsigned expected) -> bool;
     auto finish() -> bool;
 };
@@ -43,13 +44,16 @@ class ScanReader {
     usize                                columns_, rows_, rows_read_ {};
     array<rstd::int32_t, max_components> dc_predictors_ {};
     unsigned                             eob_blocks_ = 0, next_restart_ = 0, interval_remaining_;
-    bool                                 row_storage_, failed_ = false, finished_ = false;
+    Option<array<HuffmanTable::PrefixTable, 4>> ac_prefixes_;
+    bool                                        row_storage_, failed_ = false, finished_ = false;
 
     ScanReader(State& state, Input& input, bool row_storage);
+    template<typename Table>
     auto read_sequential_block(Block&              block,
                                const HuffmanTable& dc_table,
-                               const HuffmanTable& ac_table,
+                               const Table&        ac_table,
                                rstd::int32_t&      predictor) -> bool;
+    template<bool Direct>
     auto read_sequential_mcu(usize x, usize y) -> bool;
     auto dc(Block& block, const ScanComponent& entry) -> bool;
     auto eob_run(unsigned length) -> bool;

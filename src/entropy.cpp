@@ -11,6 +11,26 @@ namespace lijpeg
 {
 namespace
 {
+struct SequentialAcTable {
+    const HuffmanTable&              codes;
+    const HuffmanTable::PrefixTable& prefixes;
+
+    [[gnu::always_inline]]
+    auto lookup_prefix(unsigned prefix) const noexcept -> HuffmanTable::Prefix {
+        return prefixes.lookup(prefix);
+    }
+
+    [[gnu::always_inline]]
+    auto max_length() const noexcept -> unsigned {
+        return codes.max_length();
+    }
+
+    [[gnu::always_inline]]
+    auto lookup(unsigned length, unsigned code) const noexcept -> Option<u32> {
+        return codes.lookup(length, code);
+    }
+};
+
 auto assign_coefficient(rstd::int32_t& value, rstd::int64_t next) noexcept -> bool {
     constexpr rstd::int64_t max = 2147483647;
     if (next < -max - 1 || next > max) return false;
@@ -170,8 +190,9 @@ auto EntropyReader::magnitude(unsigned length, rstd::int32_t& value) -> bool {
     return true;
 }
 
+template<typename Table>
 [[gnu::always_inline]]
-auto EntropyReader::symbol(const HuffmanTable& table, unsigned& symbol) -> bool {
+auto EntropyReader::symbol(const Table& table, unsigned& symbol) -> bool {
     unsigned code   = 0;
     unsigned length = 0;
     unsigned limit;
@@ -223,10 +244,11 @@ auto EntropyReader::finish() -> bool {
     return discard_padding() && peek(usize(), value) && value == 0xff;
 }
 
+template<typename Table>
 [[gnu::always_inline]]
 auto ScanReader::read_sequential_block(Block&              block,
                                        const HuffmanTable& dc_table,
-                                       const HuffmanTable& ac_table,
+                                       const Table&        ac_table,
                                        rstd::int32_t&      predictor) -> bool {
     unsigned      length;
     rstd::int32_t value;
@@ -255,6 +277,7 @@ auto ScanReader::read_sequential_block(Block&              block,
     return true;
 }
 
+template<bool Direct>
 auto ScanReader::read_sequential_mcu(usize x, usize y) -> bool {
     const auto count = state_->scan.count;
     for (unsigned index = 0; index < count; ++index) {
@@ -266,13 +289,20 @@ auto ScanReader::read_sequential_mcu(usize x, usize y) -> bool {
         const auto  h         = usize(count == 1 ? 1u : component.h);
         const auto  v         = usize(count == 1 ? 1u : component.v);
         const auto  top       = (y * v) * component.block_stride + x * h;
+        const auto  ac        = [&]() -> decltype(auto) {
+            if constexpr (Direct)
+                return SequentialAcTable { ac_table, (*ac_prefixes_)[usize(entry.ac)] };
+            else
+                return (ac_table);
+        };
+        const auto& selected_ac = ac();
         for (usize row {}; row < v; ++row) {
             const auto first = top + row * component.block_stride;
             if (first > component.blocks.len() || h > component.blocks.len() - first) return false;
             for (usize column {}; column < h; ++column) {
                 auto& block = component.blocks[first + column];
                 if (row_storage_) block = Block {};
-                if (! read_sequential_block(block, dc_table, ac_table, predictor)) return false;
+                if (! read_sequential_block(block, dc_table, selected_ac, predictor)) return false;
             }
         }
     }
@@ -482,6 +512,19 @@ ScanReader::ScanReader(State& state, Input& input, bool row_storage)
         columns_ = component.blocks_wide;
         rows_    = component.blocks_high;
     }
+    // Amortize deriving the prefix tables across a sufficiently large sequential scan.
+    constexpr usize minimum_mcus(1024);
+    if (state.frame.header.mode != Mode::Progressive && columns_ * rows_ >= minimum_mcus) {
+        array<HuffmanTable::PrefixTable, 4> prefixes;
+        array<bool, 4>                      seen {};
+        for (unsigned index = 0; index < state.scan.count; ++index) {
+            const auto table_index = usize(state.scan.components[usize(index)].ac);
+            if (seen[table_index]) continue;
+            seen[table_index]     = true;
+            prefixes[table_index] = state.tables[usize(1)][table_index].derive_prefix_table();
+        }
+        ac_prefixes_ = Some(rstd::move(prefixes));
+    }
 }
 
 auto ScanReader::supports_rows(const State& state) noexcept -> bool {
@@ -520,8 +563,12 @@ auto ScanReader::read_row() -> JpegResult<empty> {
         return Ok(empty {});
     };
     if (state_->frame.header.mode != Mode::Progressive) {
+        if (ac_prefixes_.is_some())
+            return decode_row([&](usize x, usize row) {
+                return read_sequential_mcu<true>(x, row);
+            });
         return decode_row([&](usize x, usize row) {
-            return read_sequential_mcu(x, row);
+            return read_sequential_mcu<false>(x, row);
         });
     }
     const auto& scan = state_->scan;

@@ -446,6 +446,52 @@ TEST(Jpeg, RejectsInvalidSequentialAcSymbolsAtEveryScale) {
     }
 }
 
+TEST(Jpeg, SequentialAcPrefixTableFollowsScanDefinitions) {
+    auto bytes = copy_bytes("\xff\xd8"_bytes);
+    append_quantizer(bytes, 8);
+    append_segment(
+        bytes, 0xc0, "\x08\x01\x00\x01\x00\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"_bytes);
+    append_table(bytes, 0x00, "\x01"_bytes, "\x00"_bytes);
+    for (unsigned component = 1; component <= 3; ++component) {
+        array<u8, 3> counts {};
+        counts[usize(component - 1)] = u8(1);
+        append_table(bytes, 0x10, counts.as_slice(), "\x00"_bytes);
+        array<u8, 6> scan { u8(1), u8(component), u8(0), u8(0), u8(63), u8(0) };
+        append_segment(bytes, 0xda, scan.as_slice());
+        bytes.resize(bytes.len() + usize(128 * (component + 1)), u8(0));
+    }
+    append_end(bytes);
+    auto decoded = lijpeg::decode(bytes.as_slice());
+    ASSERT_TRUE(decoded.is_ok());
+    auto image = decoded.unwrap();
+    EXPECT_EQ(image.pixels.bytes().len(), usize(256 * 256 * 3));
+    for (auto sample : image.pixels.bytes())
+        if (sample != u8(128)) {
+            EXPECT_EQ(sample, u8(128));
+            break;
+        }
+}
+
+TEST(Jpeg, SequentialAcPrefixTablePreservesRunOverflowOffset) {
+    auto bytes              = gray_frame();
+    auto frame              = header_marker(bytes.as_slice(), u8(0xc0)).unwrap();
+    bytes[frame + usize(7)] = u8(0x20);
+    bytes[frame + usize(8)] = u8(0);
+    append_table(bytes, 0x00, "\x01"_bytes, "\x00"_bytes);
+    append_table(bytes, 0x10, "\x01\x00\x00\x01"_bytes, "\xf0\xf1"_bytes);
+    // A zero DC and three ZRLs precede a run that would place its coefficient at index 64.
+    append_gray_scan(bytes, 0x08);
+    const auto offset = bytes.len();
+    bytes.push(u8(0x7f));
+    append_end(bytes);
+
+    auto decoded = lijpeg::decode(bytes.as_slice());
+    ASSERT_TRUE(decoded.is_err());
+    const auto error = decoded.unwrap_err();
+    EXPECT_TRUE(error.is_InvalidData());
+    EXPECT_EQ(error.offset(), offset);
+}
+
 TEST(Jpeg, HuffmanPrefixPagesPreserveUncachedSuffixes) {
     const auto frame = [](slice<u8> counts, slice<u8> symbols, slice<u8> entropy) {
         auto bytes = copy_bytes("\xff\xd8"_bytes);

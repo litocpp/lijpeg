@@ -67,6 +67,25 @@ public:
         unsigned symbol;
     };
 
+    class PrefixTable {
+        friend class HuffmanTable;
+        array<u16, 1u << lookahead> entries_ {};
+
+    public:
+        [[gnu::always_inline]]
+        inline auto lookup(unsigned prefix) const noexcept -> Prefix {
+            const unsigned entry = entries_[usize(prefix)].to_primitive();
+            return { entry >> 8, entry & 255u };
+        }
+    };
+
+    auto derive_prefix_table() const noexcept -> PrefixTable {
+        PrefixTable table;
+        for (unsigned prefix = 0; prefix < (1u << lookahead); ++prefix)
+            table.entries_[usize(prefix)] = u16(short_code(prefix, 1, lookahead));
+        return table;
+    }
+
     HuffmanTable() = default;
     explicit HuffmanTable(Codebook codes): codes_(rstd::move(codes)) {}
 
