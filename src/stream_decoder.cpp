@@ -84,9 +84,7 @@ public:
     }
 
     auto read_row(mut_ref<u8[]> output) -> JpegResult<empty> {
-        const auto current = output_row_ / bands_->rows_per_band();
-        const auto required =
-            rstd::min(current + usize(bands_->needs_next_band() ? 1 : 0), scan_.rows() - usize(1));
+        const auto required = bands_->required_band(output_row_, scan_.rows());
         while (scan_.rows_read() <= required) {
             const auto band = scan_.rows_read();
             auto       read = scan_.read_row();

@@ -21,6 +21,13 @@ struct ComponentSamples {
 
 auto scaled_dimension(u32 size, unsigned block_size) noexcept -> u32;
 
+enum class CoefficientSource
+{
+    Band,
+    Frame,
+    SmoothedFrame
+};
+
 class BandRenderer {
     array<DecodeBuffer<u8>, max_components> planes_;
     array<ComponentSamples, max_components> samples_;
@@ -32,10 +39,14 @@ class BandRenderer {
 public:
     static auto make(const Frame& frame, unsigned block_size, usize max_bytes)
         -> JpegResult<BandRenderer>;
-    auto rows_per_band() const noexcept -> usize { return rows_per_band_; }
-    auto needs_next_band() const noexcept -> bool { return needs_next_band_; }
+    auto required_band(usize row, usize bands) const noexcept -> usize {
+        const auto current = row / rows_per_band_;
+        return rstd::min(current + usize(needs_next_band_ ? 1 : 0), bands - usize(1));
+    }
     auto buffer_bytes() const noexcept -> usize;
-    void push(const Frame& frame, usize band) noexcept;
+    void push(const Frame&      frame,
+              usize             band,
+              CoefficientSource source = CoefficientSource::Band) noexcept;
     void render_row(const Frame& frame, usize y, mut_ref<u8[]> output) const noexcept;
 };
 

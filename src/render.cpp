@@ -33,6 +33,7 @@ auto is_dc_only_progressive(const Frame& frame) noexcept -> bool {
 template<unsigned Size>
 void reconstruct(const Component&        component,
                  const ComponentSamples& geometry,
+                 slice<Block>            blocks,
                  mut_ref<u8[]>           destination,
                  usize                   first_block_row,
                  usize                   block_rows,
@@ -42,7 +43,6 @@ void reconstruct(const Component&        component,
     Block                   smoothed;
     const auto              width  = geometry.width.to_primitive();
     const auto              height = geometry.height.to_primitive();
-    const auto              blocks = component.blocks.as_slice();
     // Coefficient storage starts at first_block_row, while image edges are absolute.
     const auto block_limit = rstd::min(block_rows, component.blocks_high - first_block_row);
     for (usize block_y {}; block_y < block_limit; ++block_y) {
@@ -68,6 +68,37 @@ void reconstruct(const Component&        component,
 
             const auto left    = block_x.to_primitive() * Size;
             const auto columns = rstd::min(width - left, size_t(Size));
+            if constexpr (Size == 8) {
+                if (rows == 8 && columns == 8) {
+                    using Samples  = double __attribute__((ext_vector_type(8)));
+                    using Integers = int __attribute__((ext_vector_type(8)));
+                    using Bytes    = unsigned char __attribute__((ext_vector_type(8)));
+                    for (size_t y = 0; y < 8; ++y) {
+                        const auto    start = usize(y * 8);
+                        const Samples source {
+                            samples[start + usize(0)].to_primitive(),
+                            samples[start + usize(1)].to_primitive(),
+                            samples[start + usize(2)].to_primitive(),
+                            samples[start + usize(3)].to_primitive(),
+                            samples[start + usize(4)].to_primitive(),
+                            samples[start + usize(5)].to_primitive(),
+                            samples[start + usize(6)].to_primitive(),
+                            samples[start + usize(7)].to_primitive(),
+                        };
+                        // JPEG IDCT results are finite. Clamp before narrowing as in to_sample.
+                        const auto clamped = __builtin_elementwise_min(
+                            __builtin_elementwise_max(source + Samples(128.5), Samples(0.0)),
+                            Samples(255.0));
+                        const auto values = __builtin_convertvector(clamped, Integers);
+                        const auto packed = __builtin_convertvector(values, Bytes);
+                        const auto output = rstd::mem::transmute<array<u8, 8>>(packed);
+                        rstd::slice_::copy_from_slice(
+                            destination.subslice(usize((top + y) * width + left), usize(8)),
+                            output.as_slice());
+                    }
+                    continue;
+                }
+            }
             for (size_t y = 0; y < rows; ++y) {
                 auto row = destination.subslice(usize((top + y) * width + left), usize(columns));
                 for (size_t x = 0; x < columns; ++x) {
@@ -408,7 +439,7 @@ auto BandRenderer::buffer_bytes() const noexcept -> usize {
     return bytes;
 }
 
-void BandRenderer::push(const Frame& frame, usize band) noexcept {
+void BandRenderer::push(const Frame& frame, usize band, CoefficientSource source) noexcept {
     const auto slot = band % slots_;
     for (unsigned c = 0; c < frame.count; ++c) {
         const auto& component  = frame.components[usize(c)];
@@ -417,11 +448,23 @@ void BandRenderer::push(const Frame& frame, usize band) noexcept {
         const auto  length     = block_rows * usize(samples.block_size) * samples.width;
         auto        output     = planes_[usize(c)].deref_mut().subslice(slot * length, length);
         const auto  first      = band * block_rows;
+        const auto  blocks     = component.blocks.as_slice();
+        const auto  offset =
+            source == CoefficientSource::Band ? usize() : first * component.block_stride;
+        const auto input = blocks.subslice(offset, blocks.len() - offset);
         switch (samples.block_size) {
-        case 1: reconstruct<1>(component, samples, output, first, block_rows); break;
-        case 2: reconstruct<2>(component, samples, output, first, block_rows); break;
-        case 4: reconstruct<4>(component, samples, output, first, block_rows); break;
-        case 8: reconstruct<8>(component, samples, output, first, block_rows); break;
+        case 1: reconstruct<1>(component, samples, input, output, first, block_rows); break;
+        case 2: reconstruct<2>(component, samples, input, output, first, block_rows); break;
+        case 4: reconstruct<4>(component, samples, input, output, first, block_rows); break;
+        case 8:
+            reconstruct<8>(component,
+                           samples,
+                           input,
+                           output,
+                           first,
+                           block_rows,
+                           source == CoefficientSource::SmoothedFrame);
+            break;
         }
     }
 }
@@ -463,9 +506,33 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes, Share
     if (frame.header.color == ColorModel::Grayscale) {
         const auto& component = frame.components[usize(0)];
         const auto  samples   = component_samples(frame, component, 8);
-        reconstruct<8>(
-            component, samples, pixels.view_mut().bytes, usize(), component.blocks_high, smooth);
+        reconstruct<8>(component,
+                       samples,
+                       component.blocks.as_slice(),
+                       pixels.view_mut().bytes,
+                       usize(),
+                       component.blocks_high,
+                       smooth);
         return Ok(rstd::move(pixels));
+    }
+
+    // For four or more bands, the three ring slots use less space than the full planes.
+    if (frame.header.mode == Mode::Progressive && frame.mcu_rows > usize(3)) {
+        auto prepared = BandRenderer::make(frame, 8, max_working_bytes);
+        if (prepared.is_ok()) {
+            auto       bands = prepared.unwrap();
+            const auto source =
+                smooth ? CoefficientSource::SmoothedFrame : CoefficientSource::Frame;
+            auto  view = pixels.view_mut();
+            usize next {};
+            for (usize y {}; y < usize(view.height.to_primitive()); ++y) {
+                const auto needed = bands.required_band(y, frame.mcu_rows);
+                for (; next <= needed; ++next) bands.push(frame, next, source);
+                auto row = view.bytes.subslice(y * view.stride, view.stride);
+                bands.render_row(frame, y, row);
+            }
+            return Ok(rstd::move(pixels));
+        }
     }
 
     array<DecodeBuffer<u8>, max_components> planes;
@@ -483,6 +550,7 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes, Share
         max_working_bytes -= sample_count;
         reconstruct<8>(component,
                        samples[usize(c)],
+                       component.blocks.as_slice(),
                        planes[usize(c)].deref_mut(),
                        usize(),
                        component.blocks_high,

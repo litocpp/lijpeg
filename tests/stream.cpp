@@ -397,6 +397,61 @@ TEST(JpegStream, ExposesIccMarkerAndChecksExactEoi) {
     }
 }
 
+TEST(JpegStream, ProgressiveBandsPreserveSmoothedEdgesAndFitWorkingBudget) {
+    Vec<u8> bytes;
+    bytes.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
+    bytes.resize(bytes.len() + usize(64), u8(8));
+    bytes.extend_from_slice(
+        "\xff\xc2\x00\x11\x08\x00\x41\x00\x11\x03\x01\x22\x00\x02\x11\x00\x03\x11\x00"
+        "\xff\xc4\x00\x1f\x00\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b"
+        "\xff\xda\x00\x0c\x03\x01\x00\x02\x00\x03\x00\x00\x00\x00"
+        "\x72\x2b\x42\x16\xec\xc3\x40\x0b\x42\xd6\xeb\x45\xa3\x16\xba\x46\x5e\x90\x41"
+        "\xe5\xd1\x0b\xd5\xba\xdd\xdc\xb4\x08\x0d\x19\x93\x29\x8d\x02\x33\x46\xba\x5d"
+        "\x3a\x76\x99\x54\xd4\xa3\x23\x2c\x9a\x64\x08\x4c\x5e\xc2\x03\xf2\x6b\x14\x8d"
+        "\x7a\x1c\x68\x41\xdb\x58\xaa\x6b\xda\x08\x43\xff\xd9"_bytes);
+
+    auto original = lijpeg::decode(bytes.as_slice());
+    ASSERT_TRUE(original.is_ok());
+    ASSERT_EQ(original->header.width, u32(17));
+    ASSERT_EQ(original->header.height, u32(65));
+    struct Sample {
+        unsigned  x, y;
+        slice<u8> rgb;
+    };
+    constexpr Sample expected[] {
+        { 0, 15, "\x57\x1a\x00"_bytes },  { 0, 16, "\x59\x1a\x00"_bytes },
+        { 8, 31, "\xbf\x2b\x45"_bytes },  { 8, 32, "\xbf\x29\x44"_bytes },
+        { 16, 47, "\xde\x90\xce"_bytes }, { 16, 48, "\xd5\x9a\xd4"_bytes },
+        { 16, 63, "\x7c\xa7\xeb"_bytes }, { 16, 64, "\x72\x98\xdf"_bytes },
+    };
+    const auto pixels = original->pixels.bytes();
+    for (const auto& sample : expected)
+        EXPECT_EQ(pixels.subslice(usize((sample.y * 17 + sample.x) * 3), usize(3)), sample.rgb);
+
+    constexpr usize budget(32 * 1024);
+    constexpr usize coefficients(2 * 5 * 6 * 64 * sizeof(rstd::int32_t));
+    constexpr usize samples(3 * (17 * 16 + 2 * 9 * 8));
+    for (auto shortage : { usize(), usize(1) }) {
+        usize position {};
+        auto  opened = stream(bytes.as_slice(), position, usize(3), {}, usize::MAX, budget);
+        ASSERT_TRUE(opened.is_ok());
+        auto       decoder = opened.unwrap();
+        const auto needed =
+            decoder.buffer_usage().input_bytes + coefficients + samples + pixels.len();
+        ASSERT_TRUE(decoder.reserve_working_bytes(budget - needed + shortage).is_ok());
+        auto decoded = rstd::move(decoder).decode();
+        if (shortage == usize()) {
+            ASSERT_TRUE(decoded.is_ok());
+            EXPECT_EQ(decoded->pixels.bytes(), pixels);
+            EXPECT_EQ(position, bytes.len());
+        } else {
+            ASSERT_TRUE(decoded.is_err());
+            EXPECT_TRUE(decoded.unwrap_err().is_LimitExceeded());
+        }
+    }
+}
+
 TEST(JpegStream, ReservationCountsFullDecodeOutputAndCoefficientsTogether) {
     const auto bytes = jpeg_fixtures::gray_progressive;
     for (auto shortage : { usize(), usize(1) }) {
