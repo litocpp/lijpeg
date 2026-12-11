@@ -50,7 +50,42 @@ auto has_only_dc(const Block& block) noexcept -> bool {
     return __builtin_reduce_or(coefficients) == 0;
 }
 
-template<unsigned Size>
+template<typename Value>
+[[gnu::always_inline]]
+inline void write_sample_row(slice<Value> row, mut_ref<u8[]> destination) noexcept {
+    using Samples     = double __attribute__((ext_vector_type(8)));
+    using Integers    = int __attribute__((ext_vector_type(8)));
+    using Bytes       = unsigned char __attribute__((ext_vector_type(8)));
+    const auto sample = [&](usize x) noexcept -> double {
+        if constexpr (rstd::mtp::same_as<Value, double>)
+            return row[x];
+        else
+            return row[x].to_primitive();
+    };
+    const Samples source {
+        sample(usize(0)), sample(usize(1)), sample(usize(2)), sample(usize(3)),
+        sample(usize(4)), sample(usize(5)), sample(usize(6)), sample(usize(7)),
+    };
+    // JPEG IDCT results are finite. Clamp before narrowing as in to_sample.
+    const auto clamped = __builtin_elementwise_min(
+        __builtin_elementwise_max(source + Samples(128.5), Samples(0.0)), Samples(255.0));
+    const auto values = __builtin_convertvector(clamped, Integers);
+    const auto packed = __builtin_convertvector(values, Bytes);
+    const auto output = rstd::mem::transmute<array<u8, 8>>(packed);
+    rstd::slice_::copy_from_slice(destination, output.as_slice());
+}
+
+template<typename Output>
+[[gnu::always_inline]]
+inline auto reconstruct_rows(const array<f64, 64>& coefficients, const Output& output) noexcept
+    -> bool {
+    using namespace liffto;
+    if constexpr (requires { inverse_dct_8x8_sparse_rows(coefficients, output); })
+        return inverse_dct_8x8_sparse_rows(coefficients, output);
+    return false;
+}
+
+template<unsigned Size, bool SparseRows = false>
 void reconstruct_blocks(const Component&        component,
                         const ComponentSamples& geometry,
                         slice<Block>            blocks,
@@ -97,38 +132,28 @@ void reconstruct_blocks(const Component&        component,
                 coefficients[k] =
                     f64(static_cast<double>(block[k]) * component.quantization[k].to_primitive());
             }
-            if constexpr (Size == 8)
+            if constexpr (Size == 8) {
+                if constexpr (SparseRows) {
+                    if (rows == 8 && columns == 8) {
+                        const auto store = [&](unsigned y, const array<double, 8>& row) noexcept {
+                            write_sample_row(
+                                row.as_slice(),
+                                destination.subslice(usize((top + y) * width + left), usize(8)));
+                        };
+                        if (reconstruct_rows(coefficients, store)) continue;
+                    }
+                }
                 liffto::inverse_dct_8x8(coefficients, samples);
-            else
+            } else {
                 liffto::inverse_dct_8x8_reduced<Size>(coefficients, samples);
+            }
 
             if constexpr (Size == 8) {
                 if (rows == 8 && columns == 8) {
-                    using Samples  = double __attribute__((ext_vector_type(8)));
-                    using Integers = int __attribute__((ext_vector_type(8)));
-                    using Bytes    = unsigned char __attribute__((ext_vector_type(8)));
                     for (size_t y = 0; y < 8; ++y) {
-                        const auto    start = usize(y * 8);
-                        const Samples source {
-                            samples[start + usize(0)].to_primitive(),
-                            samples[start + usize(1)].to_primitive(),
-                            samples[start + usize(2)].to_primitive(),
-                            samples[start + usize(3)].to_primitive(),
-                            samples[start + usize(4)].to_primitive(),
-                            samples[start + usize(5)].to_primitive(),
-                            samples[start + usize(6)].to_primitive(),
-                            samples[start + usize(7)].to_primitive(),
-                        };
-                        // JPEG IDCT results are finite. Clamp before narrowing as in to_sample.
-                        const auto clamped = __builtin_elementwise_min(
-                            __builtin_elementwise_max(source + Samples(128.5), Samples(0.0)),
-                            Samples(255.0));
-                        const auto values = __builtin_convertvector(clamped, Integers);
-                        const auto packed = __builtin_convertvector(values, Bytes);
-                        const auto output = rstd::mem::transmute<array<u8, 8>>(packed);
-                        rstd::slice_::copy_from_slice(
-                            destination.subslice(usize((top + y) * width + left), usize(8)),
-                            output.as_slice());
+                        write_sample_row(
+                            samples.as_slice().subslice(usize(y * 8), usize(8)),
+                            destination.subslice(usize((top + y) * width + left), usize(8)));
                     }
                     continue;
                 }
@@ -152,7 +177,7 @@ void reconstruct_avx2(const Component&        component,
                       usize                   first_block_row,
                       usize                   block_rows,
                       bool                    smooth) noexcept {
-    [[clang::always_inline]] reconstruct_blocks<8>(
+    [[clang::always_inline]] reconstruct_blocks<8, true>(
         component, geometry, blocks, destination, first_block_row, block_rows, smooth);
 }
 #endif
