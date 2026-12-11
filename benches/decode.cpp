@@ -72,9 +72,11 @@ class LibjpegDecoder {
     Option<PixelBuffer>    image_;
 
     static void on_error(j_common_ptr codec) {
-        auto& error = *static_cast<Error*>(codec->err);
-        codec->err->format_message(codec, error.message);
-        longjmp(error.target, 1);
+        [[unsafe]] {
+            auto& error = *static_cast<Error*>(codec->err);
+            codec->err->format_message(codec, error.message);
+            longjmp(error.target, 1);
+        }
     }
 
 public:
@@ -88,14 +90,18 @@ public:
         error_.error_exit = on_error;
         // Keep decoder and pixel storage outside the frame handling longjmp.
         if (setjmp(error_.target)) {
-            auto message = rstd::ffi::CStr::from_ptr(error_.message).to_str();
-            return Err(message.is_ok() ? String::make(*message) : "libjpeg decode failed"_Str);
+            [[unsafe]] {
+                auto message = rstd::ffi::CStr::from_ptr(error_.message).to_str();
+                return Err(message.is_ok() ? String::make(*message) : "libjpeg decode failed"_Str);
+            }
         }
 
         jpeg_create_decompress(&codec_);
-        jpeg_mem_src(&codec_,
-                     reinterpret_cast<const unsigned char*>(work.input.as_raw_ptr()),
-                     work.input.len().to_primitive());
+        [[unsafe]] {
+            jpeg_mem_src(&codec_,
+                         reinterpret_cast<const unsigned char*>(work.input.as_raw_ptr()),
+                         work.input.len().to_primitive());
+        }
         if (jpeg_read_header(&codec_, TRUE) != JPEG_HEADER_OK)
             return Err("libjpeg did not read a complete header"_Str);
 
@@ -121,11 +127,14 @@ public:
         auto&      pixels = row.is_some() ? *row : *image_;
         const auto stride = row.is_some() ? usize() : pixels.stride();
         static_assert(sizeof(JSAMPLE) == 1);
-        auto* output = reinterpret_cast<JSAMPLE*>(pixels.view_mut().bytes.as_raw_ptr());
-        while (codec_.output_scanline < codec_.output_height) {
-            auto* scanline = output + codec_.output_scanline * stride.to_primitive();
-            if (jpeg_read_scanlines(&codec_, &scanline, 1) != 1)
-                return Err("libjpeg did not read a complete scanline"_Str);
+        // The verified dimensions and format fit the owned frame or the reused row.
+        [[unsafe]] {
+            auto* output = reinterpret_cast<JSAMPLE*>(pixels.view_mut().bytes.as_raw_ptr());
+            while (codec_.output_scanline < codec_.output_height) {
+                auto* scanline = output + codec_.output_scanline * stride.to_primitive();
+                if (jpeg_read_scanlines(&codec_, &scanline, 1) != 1)
+                    return Err("libjpeg did not read a complete scanline"_Str);
+            }
         }
         if (! jpeg_finish_decompress(&codec_) || error_.num_warnings != 0)
             return Err("libjpeg did not finish decoding without warnings"_Str);
@@ -176,7 +185,14 @@ auto add_case(Suite&   suite,
 
 auto add_comparison(Suite& suite, ref<str> name, ref<str> operation, Workload work)
     -> Result<empty, String> {
-    rstd_try(add_case(suite, name, operation, "lijpeg"_str, work, decode_lijpeg));
+    rstd_try(add_case(suite,
+                      name,
+                      operation,
+                      "lijpeg"_str,
+                      work,
+                      [](const Workload& workload, Option<PixelBuffer>& row) {
+                          return decode_lijpeg(workload, row);
+                      }));
     return add_case(suite,
                     name,
                     operation,
@@ -242,7 +258,7 @@ auto run(RunnerOptions options, const Vec<String>& paths) -> Result<bool, String
 } // namespace
 
 auto main(int argc, const char* const* argv) -> int {
-    rstd::env::args_init(argc, argv);
+    [[unsafe]] { rstd::env::args_init(argc, argv); }
     RunnerOptions options;
     Vec<String>   paths;
     auto          args = rstd::env::args();

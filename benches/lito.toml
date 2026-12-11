@@ -6,6 +6,9 @@ version = "0.1.0"
 name = "lijpeg-bench"
 sources = ["decode.cpp"]
 
+[profile.base]
+safety = true
+
 [dependencies]
 lijpeg = { path = ".." }
 rstd-bench = { version = "0.1.17" }
