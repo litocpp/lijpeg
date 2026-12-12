@@ -118,9 +118,9 @@ public:
 };
 } // namespace
 
-auto decode_baseline_rows(State& state, Input& input, DecodeLimits limits, SharedAllocator output)
-    -> JpegResult<Image> {
-    auto opened = RowSession::open(state, input, limits.max_coefficient_bytes, 8, None());
+auto decode_baseline_rows(State& state, Input& input, SharedAllocator output) -> JpegResult<Image> {
+    const auto& limits = state.limits;
+    auto        opened = RowSession::open(state, input, limits.max_coefficient_bytes, 8, None());
     if (opened.is_err()) return Err(opened.unwrap_err());
     auto rows      = opened.unwrap();
     auto allocated = [&]() -> JpegResult<licolor::PixelBuffer> {
@@ -153,7 +153,6 @@ auto decode_baseline_rows(State& state, Input& input, DecodeLimits limits, Share
 struct StreamDecoderState {
     Input              input;
     State              state;
-    DecodeLimits       limits;
     usize              max_working_bytes;
     Option<RowSession> rows;
     unsigned           block_size          = 8;
@@ -166,7 +165,7 @@ struct StreamDecoderState {
                        usize                                                  max_working_bytes,
                        SharedAllocator                                        working)
         : input(rstd::move(reader), limits.max_input_bytes, max_working_bytes, working.clone()),
-          limits(limits),
+          state { .limits = rstd::move(limits) },
           max_working_bytes(max_working_bytes) {
         state.frame.working = rstd::move(working);
     }
@@ -189,7 +188,7 @@ struct StreamDecoderState {
     auto prepare_rows() -> JpegResult<empty> {
         if (rows.is_some()) return Ok(empty {});
         auto opened = RowSession::open(
-            state, input, limits.max_coefficient_bytes, block_size, Some(max_working_bytes));
+            state, input, state.limits.max_coefficient_bytes, block_size, Some(max_working_bytes));
         if (opened.is_err()) return Err(opened.unwrap_err());
         rows = Some(opened.unwrap());
         return Ok(empty {});
@@ -206,7 +205,7 @@ struct StreamDecoderState {
     auto finish() -> JpegResult<empty> {
         auto prepared = prepare_rows();
         if (prepared.is_err()) return prepared;
-        auto finished = rows->finish(limits.require_eof);
+        auto finished = rows->finish(state.limits.require_eof);
         rows          = None();
         complete      = finished.is_ok();
         return finished;
@@ -323,6 +322,6 @@ auto StreamDecoder::decode(SharedAllocator output) && -> JpegResult<Image> {
     auto& state    = **state_;
     state.complete = true;
     auto working = state.full_working_budget ? Some(usize(state.max_working_bytes)) : None<usize>();
-    return decode_frame(state.state, state.input, state.limits, working, rstd::move(output));
+    return decode_frame(state.state, state.input, working, rstd::move(output));
 }
 } // namespace lijpeg

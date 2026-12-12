@@ -13,6 +13,7 @@ class Input {
     usize input_limit_ {}, buffer_limit_ {};
     bool  eof_ = false;
 
+    auto transfer(usize count, Option<mut_ref<u8[]>> output) -> JpegResult<empty>;
     auto available(usize count, bool read_ahead) -> JpegResult<slice<u8>>;
 
 public:
@@ -39,7 +40,10 @@ public:
     }
     auto window(usize minimum) -> JpegResult<slice<u8>>;
     auto take(usize count) -> JpegResult<slice<u8>>;
-    auto discard(usize count) -> JpegResult<empty>;
+    auto discard(usize count) -> JpegResult<empty> { return transfer(count, {}); }
+    auto read_exact(mut_ref<u8[]> output) -> JpegResult<empty> {
+        return transfer(output.len(), Some(output));
+    }
     auto require_eof() -> JpegResult<empty>;
 };
 

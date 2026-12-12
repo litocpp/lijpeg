@@ -91,19 +91,20 @@ auto Input::take(usize count) -> JpegResult<slice<u8>> {
     return found;
 }
 
-auto Input::discard(usize count) -> JpegResult<empty> {
-    if (reader_.is_none()) {
-        auto discarded = take(count);
-        if (discarded.is_err()) return Err(discarded.unwrap_err());
-        return Ok(empty {});
+auto Input::transfer(usize count, Option<mut_ref<u8[]>> output) -> JpegResult<empty> {
+    auto window = count;
+    if (reader_.is_some()) {
+        if (count > input_limit_ - position_ || (count != usize() && buffer_limit_ == usize()))
+            return Err(Error::LimitExceeded().at(position_));
+        window = preferred_buffer_size(buffer_limit_);
     }
-    if (count > input_limit_ - position_ || (count != usize() && buffer_limit_ == usize()))
-        return Err(Error::LimitExceeded().at(position_));
-    const auto window = preferred_buffer_size(buffer_limit_);
     while (count != usize()) {
-        auto amount    = rstd::min(count, window);
-        auto discarded = take(amount);
-        if (discarded.is_err()) return Err(discarded.unwrap_err());
+        const auto amount = rstd::min(count, window);
+        auto       part   = take(amount);
+        if (part.is_err()) return Err(part.unwrap_err());
+        if (output.is_some())
+            rstd::slice_::copy_from_slice(output->subslice(output->len() - count, amount),
+                                          part.unwrap());
         count -= amount;
     }
     return Ok(empty {});

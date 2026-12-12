@@ -68,6 +68,7 @@ struct Scan {
 };
 
 struct State {
+    DecodeLimits                     limits;
     Frame                            frame;
     array<array<HuffmanTable, 4>, 2> tables {};
     array<array<bool, 4>, 2>         huffman_defined {};

@@ -620,3 +620,63 @@ TEST(JpegStream, BaselineMaterializationKeepsFullCoefficientLimitAndScanErrorPri
     ASSERT_TRUE(malformed.is_err());
     EXPECT_TRUE(malformed.unwrap_err().is_UnexpectedEof());
 }
+
+TEST(JpegStream, CollectsExifXmpAndIptcDuringHeaderRead) {
+    using limediameta::PacketKind;
+    Vec<u8> file;
+    file.extend_from_slice("\xff\xd8"_bytes);
+    auto segment = [&](u8 marker, slice<u8> bytes) {
+        file.push(0xff_u8);
+        file.push(u8(marker));
+        file.extend_from_slice((bytes.len() + 2_usize).as_cast<u16>().to_be_bytes().as_slice());
+        file.extend_from_slice(bytes);
+    };
+    segment(0xe1_u8, "other\0\0"_bytes);
+    segment(0xe1_u8,
+            "Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"_bytes);
+    segment(0xe1_u8, "http://ns.adobe.com/xap/1.0/\0<x/>"_bytes);
+    segment(0xed_u8,
+            "Photoshop 3.0\0"
+            "8BIM\x04\x01\x02hi\0\0\0\0\x01!\0"
+            "8BIM\x04\x04\0\0\0\0\0\x06\x1c\x02\x05\0\x01Q"_bytes);
+    const auto jpeg = jpeg_fixtures::gray_pixel;
+    file.extend_from_slice(jpeg.subslice(2_usize, jpeg.len() - 2_usize));
+    auto  metadata = limediameta::Metadata::collect().unwrap();
+    usize position {};
+    auto  decoder = stream(file.as_slice(), position, 1_usize, { .metadata = metadata }).unwrap();
+    EXPECT_LT(position, file.len());
+    auto exif = metadata.exif().unwrap().unwrap();
+    EXPECT_EQ(*exif.orientation(), 6_u16);
+    EXPECT_EQ(*metadata.bytes(PacketKind::Xmp), "<x/>"_bytes);
+    EXPECT_EQ(*metadata.bytes(PacketKind::Iptc), "\x1c\x02\x05\0\x01Q"_bytes);
+    ASSERT_TRUE(decoder.finish().is_ok());
+    EXPECT_EQ(position, file.len());
+
+    auto copy    = limediameta::Metadata::collect().unwrap();
+    auto decoded = lijpeg::decode(file.as_slice(), { .metadata = copy }).unwrap();
+    EXPECT_EQ(*copy.bytes(PacketKind::Exif), exif.bytes());
+    EXPECT_EQ(decoded.header.width, 1_u32);
+    auto small = limediameta::Metadata::collect(25_usize).unwrap();
+    EXPECT_TRUE(lijpeg::Decoder::open(file.as_slice(), { .metadata = small })
+                    .unwrap_err()
+                    .is_LimitExceeded());
+}
+
+TEST(JpegStream, CollectsOnlyCompletePhotoshopResourcesAndPreservesIoOffsets) {
+    constexpr auto app13       = "\xff\xd8\xff\xed\x00\x1e"
+                                 "Photoshop 3.0\0"
+                                 "8BIM\x04\x04\0\0\0\0\0\x01Q\0"_bytes;
+    auto           missing_pad = app13.subslice(0_usize, app13.len() - 1_usize);
+    auto           metadata    = limediameta::Metadata::collect().unwrap();
+    auto incomplete = lijpeg::Decoder::open(missing_pad, { .metadata = metadata }).unwrap_err();
+    EXPECT_TRUE(incomplete.is_UnexpectedEof());
+    EXPECT_EQ(incomplete.offset(), 2_usize);
+    EXPECT_TRUE(metadata.bytes(limediameta::PacketKind::Iptc).is_none());
+
+    usize position {};
+    auto  failure =
+        stream(app13, position, 1_usize, { .metadata = metadata }, missing_pad.len()).unwrap_err();
+    EXPECT_TRUE(failure.is_Io());
+    EXPECT_EQ(failure.offset(), missing_pad.len());
+    EXPECT_TRUE(metadata.bytes(limediameta::PacketKind::Iptc).is_none());
+}

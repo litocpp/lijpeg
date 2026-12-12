@@ -7,12 +7,12 @@ using namespace rstd::prelude;
 export namespace lijpeg
 {
 class Decoder {
-    slice<u8>    input_;
-    DecodeLimits limits_;
-    State        state_;
-    bool         consumed_ = false;
+    slice<u8> input_;
+    State     state_;
+    bool      consumed_ = false;
 
-    Decoder(slice<u8> input, DecodeLimits limits): input_(input), limits_(limits) {}
+    Decoder(slice<u8> input, DecodeLimits limits)
+        : input_(input), state_ { .limits = rstd::move(limits) } {}
 
 public:
     Decoder(const Decoder&)                    = delete;

@@ -3,6 +3,7 @@ module;
 export module lijpeg:types;
 export import rstd;
 export import licolor;
+export import limediameta;
 
 using namespace rstd::prelude;
 
@@ -71,11 +72,12 @@ struct Image {
 };
 
 struct DecodeLimits {
-    usize max_input_bytes { 256 * 1024 * 1024 };
-    usize max_coefficient_bytes { 256 * 1024 * 1024 };
-    usize max_output_bytes { 256 * 1024 * 1024 };
-    bool  require_eof                 = false;
-    bool  account_fixed_working_bytes = false;
+    usize                 max_input_bytes { 256 * 1024 * 1024 };
+    usize                 max_coefficient_bytes { 256 * 1024 * 1024 };
+    usize                 max_output_bytes { 256 * 1024 * 1024 };
+    bool                  require_eof                 = false;
+    bool                  account_fixed_working_bytes = false;
+    limediameta::Metadata metadata {};
 };
 } // namespace lijpeg
 

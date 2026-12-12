@@ -1,3 +1,5 @@
+module;
+#include <rstd/macro.hpp>
 module lijpeg;
 import :decode_common;
 import :decoder;
@@ -34,7 +36,9 @@ enum Marker : unsigned
     Dhp            = 0xde,
     Exp            = 0xdf,
     App0           = 0xe0,
+    App1           = 0xe1,
     App2           = 0xe2,
+    App13          = 0xed,
     App14          = 0xee,
     App15          = 0xef,
     Com            = 0xfe
@@ -68,10 +72,81 @@ auto segment_error(Error error, usize start) -> Error {
     return error;
 }
 
-auto next_segment(Input& input, Frame& frame, Option<usize> input_limit_without_masks)
+using limediameta::PacketKind;
+
+auto read_packet(Input&                       input,
+                 usize                        size,
+                 const limediameta::Metadata& metadata,
+                 PacketKind                   kind,
+                 usize                        trailing = {}) -> JpegResult<empty> {
+    if (! metadata.wants(kind)) return input.discard(size + trailing);
+    auto storage = metadata.allocate(size);
+    if (storage.is_err())
+        return Err(storage.unwrap_err() == limediameta::Error::LimitExceeded
+                       ? Error::LimitExceeded()
+                       : Error::Allocation());
+    auto bytes = storage.unwrap();
+    rstd_try(input.read_exact(bytes.deref_mut()));
+    if (trailing != usize()) rstd_try(input.discard(trailing));
+    auto stored = metadata.store(kind, rstd::move(bytes));
+    if (stored.is_err()) return Err(Error::LimitExceeded());
+    return Ok(empty {});
+}
+
+auto read_app1(Input& input, usize size, const limediameta::Metadata& metadata)
+    -> JpegResult<empty> {
+    constexpr auto exif = "Exif\0\0"_bytes;
+    constexpr auto xmp  = "http://ns.adobe.com/xap/1.0/\0"_bytes;
+    if (size < exif.len()) return input.discard(size);
+    auto prefix = rstd_try(input.take(exif.len()));
+    size -= exif.len();
+    if (prefix == exif) return read_packet(input, size, metadata, PacketKind::Exif);
+    const auto tail = xmp.subslice(exif.len(), xmp.len() - exif.len());
+    if (size < tail.len() || prefix != xmp.subslice(usize(), exif.len()))
+        return input.discard(size);
+    auto suffix = rstd_try(input.take(tail.len()));
+    size -= tail.len();
+    if (suffix != tail) return input.discard(size);
+    return read_packet(input, size, metadata, PacketKind::Xmp);
+}
+
+auto read_app13(Input& input, usize size, const limediameta::Metadata& metadata)
+    -> JpegResult<empty> {
+    constexpr auto signature = "Photoshop 3.0\0"_bytes;
+    if (size < signature.len()) return input.discard(size);
+    auto prefix = rstd_try(input.take(signature.len()));
+    size -= signature.len();
+    if (prefix != signature) return input.discard(size);
+    while (size >= usize(12)) {
+        auto header = rstd_try(input.take(usize(7)));
+        size -= usize(7);
+        if (header.subslice(usize(), usize(4)) != "8BIM"_bytes) break;
+        const auto id = be16(header, usize(4));
+        // Both the Pascal name and the resource data are padded to even lengths.
+        const auto name = usize(value(header, usize(6)) | 1u);
+        if (name + usize(4) > size) break;
+        rstd_try(input.discard(name));
+        auto length = rstd_try(input.take(usize(4)));
+        size -= name + usize(4);
+        const auto count =
+            usize(u32::from_be_bytes(
+                      { length[usize()], length[usize(1)], length[usize(2)], length[usize(3)] })
+                      .to_primitive());
+        if (count > size || count % usize(2) > size - count) break;
+        if (id == 0x0404)
+            return read_packet(input, count, metadata, PacketKind::Iptc, size - count);
+        const auto padded = count + count % usize(2);
+        rstd_try(input.discard(padded));
+        size -= padded;
+    }
+    return input.discard(size);
+}
+
+auto next_segment(Input& input, State& state, Option<usize> input_limit_without_masks)
     -> JpegResult<Segment> {
-    auto start = input.position();
-    auto code  = next_marker(input);
+    auto& frame = state.frame;
+    auto  start = input.position();
+    auto  code  = next_marker(input);
     if (code.is_err()) return Err(code.unwrap_err());
     auto marker = code.unwrap();
     if (standalone(marker)) return Ok(Segment { marker, {}, start });
@@ -79,7 +154,19 @@ auto next_segment(Input& input, Frame& frame, Option<usize> input_limit_without_
     if (bytes.is_err()) return Err(segment_error(bytes.unwrap_err(), start));
     auto length = usize(be16(bytes.unwrap(), usize()));
     if (length < usize(2)) return Err(Error::InvalidData().at(start));
-    auto count = length - usize(2);
+    auto        count    = length - usize(2);
+    const auto& metadata = state.limits.metadata;
+    if ((marker == App1 && (metadata.wants(PacketKind::Exif) || metadata.wants(PacketKind::Xmp))) ||
+        (marker == App13 && metadata.wants(PacketKind::Iptc))) {
+        auto read =
+            marker == App1 ? read_app1(input, count, metadata) : read_app13(input, count, metadata);
+        if (read.is_err()) {
+            auto error = read.unwrap_err();
+            if (error.is_Io()) return Err(rstd::move(error));
+            return Err(rstd::move(error).at(start));
+        }
+        return Ok(Segment { marker, {}, start });
+    }
     if (marker == Com || (marker > App0 && marker <= App15 && marker != App14)) {
         bool       has_icc_profile = false;
         const auto icc_signature   = "ICC_PROFILE"_bytes;
@@ -356,7 +443,7 @@ auto allocate_coefficients(Frame& frame, usize maximum, bool row_storage, DcOnly
 auto read_until_scan(State& state, Input& input, Option<usize> input_limit_without_masks)
     -> JpegResult<bool> {
     for (;;) {
-        auto read = next_segment(input, state.frame, input_limit_without_masks);
+        auto read = next_segment(input, state, input_limit_without_masks);
         if (read.is_err()) return Err(read.unwrap_err());
         state.position            = input.position();
         auto              segment = read.unwrap();
@@ -434,7 +521,6 @@ auto latch_quantization(State& state) -> JpegResult<empty> {
 }
 Decoder::Decoder(Decoder&& other) noexcept
     : input_(other.input_),
-      limits_(other.limits_),
       state_(rstd::move(other.state_)),
       consumed_(rstd::exchange(other.consumed_, true)) {
 }
@@ -442,7 +528,6 @@ Decoder::Decoder(Decoder&& other) noexcept
 auto Decoder::operator=(Decoder&& other) noexcept -> Decoder& {
     if (this != &other) {
         input_    = other.input_;
-        limits_   = other.limits_;
         state_    = rstd::move(other.state_);
         consumed_ = rstd::exchange(other.consumed_, true);
     }
@@ -455,7 +540,7 @@ auto matches_signature(slice<u8> prefix) noexcept -> bool {
 
 auto Decoder::open(slice<u8> input, DecodeLimits limits) -> JpegResult<Decoder> {
     if (input.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
-    Decoder decoder(input, limits);
+    Decoder decoder(input, rstd::move(limits));
     Input   bytes(input);
     auto    headers = read_header(decoder.state_, bytes);
     if (headers.is_err()) return Err(headers.unwrap_err());
@@ -466,21 +551,21 @@ auto Decoder::decode() && -> JpegResult<Image> {
     if (consumed_) return Err(Error::InvalidState());
     consumed_ = true;
     Input bytes(input_, state_.position);
-    return decode_frame(state_, bytes, limits_);
+    return decode_frame(state_, bytes);
 }
 
 auto decode_frame(State&          state,
                   Input&          input,
-                  DecodeLimits    limits,
                   Option<usize>   max_working_bytes,
                   SharedAllocator output) -> JpegResult<Image> {
-    auto& frame = state.frame;
+    const auto& limits = state.limits;
+    auto&       frame  = state.frame;
     if (max_working_bytes.is_none() && frame.mcu_rows > usize(1) &&
         ScanReader::supports_rows(state)) {
         // Full decode still applies the coefficient limit to the full-frame layout.
         if (! coefficients_fit(frame, limits.max_coefficient_bytes, false))
             return Err(Error::LimitExceeded());
-        return decode_baseline_rows(state, input, limits, rstd::move(output));
+        return decode_baseline_rows(state, input, rstd::move(output));
     }
     const auto working_budget = max_working_bytes.unwrap_or(usize::MAX);
     auto       allocated      = allocate_coefficients(
