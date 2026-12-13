@@ -1,2 +1,10 @@
+<release version="0.1.1" date="2026-12-13">
+  <description>
+    <ul>
+      <li>Read scaled rows from multi-scan JPEG images with StreamDecoder.</li>
+      <li>Collect Exif, XMP and IPTC metadata from APP1 and APP13 markers.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-12-11">
 </release>
