@@ -56,7 +56,8 @@ public:
     auto        info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto        info() const&& -> const Header& = delete;
     auto        supports_rows() const noexcept -> bool;
-    // Configures single-scan baseline row output before decoding starts.
+    // Enables row output. Multiple scans retain coefficients through EOI, reduced to
+    // DC values and AC presence masks at eighth scale.
     auto set_scale(Scale scale) -> JpegResult<empty>;
     // Scaled row dimensions round up. info() retains the encoded dimensions.
     auto output_info() const noexcept -> Header;

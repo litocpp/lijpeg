@@ -256,7 +256,7 @@ auto component_samples(const Frame& frame, const Component& component, unsigned 
     -> ComponentSamples {
     auto component_size = block_size;
     // A larger component IDCT can replace an integral upsampling pass on both axes.
-    while (component_size < 8 &&
+    while (! component.coefficients.is_Dc() && component_size < 8 &&
            (frame.max_h * block_size) % (component.h * component_size * 2) == 0 &&
            (frame.max_v * block_size) % (component.v * component_size * 2) == 0)
         component_size *= 2;
@@ -643,6 +643,7 @@ auto BandRenderer::prepare(const Frame& frame, unsigned block_size) noexcept -> 
     renderer.rows_per_band_       = usize(block_size * (single_component ? 1u : frame.max_v));
     renderer.width_               = scaled_dimension(frame.header.width, block_size);
     renderer.scaled_              = block_size != 8;
+    renderer.smooth_              = ! renderer.scaled_ && is_dc_only_progressive(frame);
     renderer.needs_next_band_     = ! renderer.scaled_;
     const auto bands = single_component ? frame.components[usize(0)].blocks_high : frame.mcu_rows;
     for (unsigned c = 0; c < frame.count; ++c) {
@@ -706,9 +707,12 @@ void BandRenderer::push(const Frame& frame, usize band, CoefficientSource source
         const auto  length     = block_rows * usize(samples.block_size) * samples.width;
         auto        output     = planes_[usize(c)].deref_mut().subslice(slot * length, length);
         const auto  first      = band * block_rows;
+        const auto  offset =
+            source == CoefficientSource::Band ? usize() : first * component.block_stride;
         if (component.coefficients.is_Dc()) {
+            const auto values = component.coefficients.as_Dc().values.as_slice();
             reconstruct_dc_band(component,
-                                component.coefficients.as_Dc().values.as_slice(),
+                                values.subslice(offset, values.len() - offset),
                                 samples.width,
                                 output,
                                 first,
@@ -716,9 +720,7 @@ void BandRenderer::push(const Frame& frame, usize band, CoefficientSource source
             continue;
         }
         const auto blocks = component.coefficients.as_Blocks().values.as_slice();
-        const auto offset =
-            source == CoefficientSource::Band ? usize() : first * component.block_stride;
-        const auto input = blocks.subslice(offset, blocks.len() - offset);
+        const auto input  = blocks.subslice(offset, blocks.len() - offset);
         switch (samples.block_size) {
         case 1:
             reconstruct_dc_band(component, input, samples.width, output, first, block_rows);
@@ -726,13 +728,7 @@ void BandRenderer::push(const Frame& frame, usize band, CoefficientSource source
         case 2: reconstruct<2>(component, samples, input, output, first, block_rows); break;
         case 4: reconstruct<4>(component, samples, input, output, first, block_rows); break;
         case 8:
-            reconstruct<8>(component,
-                           samples,
-                           input,
-                           output,
-                           first,
-                           block_rows,
-                           source == CoefficientSource::SmoothedFrame);
+            reconstruct<8>(component, samples, input, output, first, block_rows, smooth_);
             break;
         }
     }
@@ -789,14 +785,12 @@ auto render(const Frame& frame, usize max_output, usize max_working_bytes, Share
     if (frame.header.mode == Mode::Progressive && frame.mcu_rows > usize(3)) {
         auto prepared = BandRenderer::make(frame, 8, max_working_bytes);
         if (prepared.is_ok()) {
-            auto       bands = prepared.unwrap();
-            const auto source =
-                smooth ? CoefficientSource::SmoothedFrame : CoefficientSource::Frame;
-            auto  view = pixels.view_mut();
+            auto  bands = prepared.unwrap();
+            auto  view  = pixels.view_mut();
             usize next {};
             for (usize y {}; y < usize(view.height.to_primitive()); ++y) {
                 const auto needed = bands.required_band(y, frame.mcu_rows);
-                for (; next <= needed; ++next) bands.push(frame, next, source);
+                for (; next <= needed; ++next) bands.push(frame, next, CoefficientSource::Frame);
                 auto row = view.bytes.subslice(y * view.stride, view.stride);
                 bands.render_row(frame, y, row);
             }

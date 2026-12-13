@@ -24,8 +24,7 @@ auto scaled_dimension(u32 size, unsigned block_size) noexcept -> u32;
 enum class CoefficientSource
 {
     Band,
-    Frame,
-    SmoothedFrame
+    Frame
 };
 
 class BandRenderer {
@@ -34,7 +33,7 @@ class BandRenderer {
     usize                                   rows_per_band_ {};
     usize                                   slots_ {};
     u32                                     width_ {};
-    bool                                    scaled_ {}, needs_next_band_ {};
+    bool                                    scaled_ {}, needs_next_band_ {}, smooth_ {};
 
 public:
     static auto prepare(const Frame& frame, unsigned block_size) noexcept -> BandRenderer;

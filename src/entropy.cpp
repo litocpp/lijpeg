@@ -364,9 +364,8 @@ auto ScanReader::read_sequential_mcu(usize x, usize y) -> bool {
     return true;
 }
 
-auto ScanReader::dc(Block& block, const ScanComponent& entry) -> bool {
-    auto& coefficient = block[usize(0)];
-    auto  quantum     = 1u << state_->scan.al;
+auto ScanReader::dc(rstd::int32_t& coefficient, const ScanComponent& entry) -> bool {
+    auto quantum = 1u << state_->scan.al;
     if (state_->scan.ah != 0) {
         unsigned correction;
         if (! input_.bit(correction)) return false;
@@ -528,10 +527,13 @@ auto ScanReader::ac_refine(Block&              block,
 
 auto ScanReader::read_dc_block(Component& component, const ScanComponent& entry, usize x, usize y)
     -> bool {
-    auto&      blocks = component.coefficients.as_Blocks().values;
-    const auto index  = y * component.block_stride + x;
-    if (index >= blocks.len()) return false;
-    return dc(blocks[index], entry);
+    const auto index = y * component.block_stride + x;
+    if (component.coefficients.is_Dc()) {
+        auto& values = component.coefficients.as_Dc().values;
+        return index < values.len() && dc(values[index], entry);
+    }
+    auto& blocks = component.coefficients.as_Blocks().values;
+    return index < blocks.len() && dc(blocks[index][usize()], entry);
 }
 
 auto ScanReader::read_dc_mcu(usize x, usize y) -> bool {
@@ -592,11 +594,7 @@ auto ScanReader::open(State& state, Input& input, bool row_storage) -> JpegResul
     if (row_storage && ! supports_rows(state))
         return Err(Error::Unsupported().at(input.position()));
     if (! prepare_scan(state)) return Err(Error::InvalidData().at(input.position()));
-    bool dc_only = false;
-    if (row_storage)
-        for (unsigned i = 0; i < state.frame.count; ++i)
-            dc_only |= state.frame.components[usize(i)].coefficients.is_Dc();
-    return Ok(ScanReader(state, input, row_storage, dc_only));
+    return Ok(ScanReader(state, input, row_storage, state.frame.has_dc_storage()));
 }
 
 auto ScanReader::read_row() -> JpegResult<empty> {
@@ -657,17 +655,27 @@ auto ScanReader::read_row() -> JpegResult<empty> {
         scan.ss, scan.se, 1u << scan.al, (all << scan.ss) & (all >> (63 - scan.se))
     };
     const auto decode_ac_row = [&]<bool Indexed, bool Refine>() {
-        return decode_row([&](usize x, usize row) {
-            auto&      blocks = component.coefficients.as_Blocks().values;
-            const auto index  = row * component.block_stride + x;
-            if (index >= blocks.len()) return false;
-            auto&  block = blocks[index];
-            AcMask unused {};
-            auto&  mask = Indexed ? masks[component.ac_mask_offset + index] : unused;
+        const auto read = [&](Block& block, AcMask& mask) {
             if constexpr (Refine)
                 return ac_refine<Indexed>(block, table, band, mask);
             else
                 return ac_first<Indexed>(block, table, band, mask);
+        };
+        if (component.coefficients.is_Dc()) {
+            // Only the nonzero positions affect later AC refinement reads.
+            Block discarded {};
+            return decode_row([&](usize x, usize row) {
+                const auto index = component.ac_mask_offset + row * component.block_stride + x;
+                return index < masks.len() && read(discarded, masks[index]);
+            });
+        }
+        auto& blocks = component.coefficients.as_Blocks().values;
+        return decode_row([&](usize x, usize row) {
+            const auto index = row * component.block_stride + x;
+            if (index >= blocks.len()) return false;
+            AcMask unused {};
+            auto&  mask = Indexed ? masks[component.ac_mask_offset + index] : unused;
+            return read(blocks[index], mask);
         });
     };
     const auto indexed = ! masks.is_empty();

@@ -56,7 +56,7 @@ class ScanReader {
                                rstd::int32_t&      predictor) -> bool;
     template<bool Direct, bool DcOnly = false>
     auto read_sequential_mcu(usize x, usize y) -> bool;
-    auto dc(Block& block, const ScanComponent& entry) -> bool;
+    auto dc(rstd::int32_t& coefficient, const ScanComponent& entry) -> bool;
     auto eob_run(unsigned length) -> bool;
     template<bool Indexed>
     auto ac_first(Block& block, const HuffmanTable& table, const AcBand& band, AcMask& mask)

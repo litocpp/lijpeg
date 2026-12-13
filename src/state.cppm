@@ -55,6 +55,12 @@ struct Frame {
     array<Component, max_components> components;
     DecodeBuffer<AcMask>             ac_masks;
     SharedAllocator                  working;
+
+    auto has_dc_storage() const noexcept -> bool {
+        for (unsigned i = 0; i < count; ++i)
+            if (components[usize(i)].coefficients.is_Dc()) return true;
+        return false;
+    }
 };
 
 struct ScanComponent {

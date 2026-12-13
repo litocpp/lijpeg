@@ -116,15 +116,175 @@ TEST(JpegStream, ProgressiveAndSeparatedBaselineUsePreparedFullDecode) {
         ASSERT_TRUE(opened.is_ok());
         auto reader = opened.unwrap();
         EXPECT_FALSE(reader.supports_rows());
-        auto scaled = reader.set_scale(lijpeg::Scale::Half);
-        ASSERT_TRUE(scaled.is_err());
-        EXPECT_TRUE(scaled.unwrap_err().is_Unsupported());
         EXPECT_LT(position, bytes.len());
         auto decoded = rstd::move(reader).decode();
         ASSERT_TRUE(decoded.is_ok());
         auto output = decoded.unwrap();
         EXPECT_EQ(output.pixels.bytes(), expected.pixels.bytes());
         EXPECT_EQ(position, bytes.len());
+    }
+}
+
+TEST(JpegStream, MultiScanRowsMatchEquivalentScans) {
+    using namespace jpeg_fixtures;
+    using lijpeg::Scale;
+    struct Pair {
+        slice<u8> sequential, progressive;
+    };
+    const Pair cases[] {
+        { gray_baseline, gray_progressive },
+        { ycbcr444_baseline, ycbcr444_progressive },
+        { ycbcr422_multiscan, ycbcr422_progressive },
+        { ycbcr420_restart, ycbcr420_progressive },
+        { rgb_baseline, rgb_progressive },
+    };
+    for (const auto& pair : cases) {
+        for (auto scale : { Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth }) {
+            usize first_position {}, second_position {};
+            auto  first  = stream(pair.sequential, first_position, usize(1)).unwrap();
+            auto  second = stream(pair.progressive, second_position, usize(3)).unwrap();
+            EXPECT_FALSE(second.supports_rows());
+            const auto position = second_position;
+            ASSERT_TRUE(first.set_scale(scale).is_ok());
+            ASSERT_TRUE(second.set_scale(scale).is_ok());
+            EXPECT_EQ(position, second_position);
+            EXPECT_TRUE(second.supports_rows());
+            const auto header = second.output_info();
+            ASSERT_EQ(header.width, first.output_info().width);
+            ASSERT_EQ(header.height, first.output_info().height);
+            auto row = [&] {
+                return licolor::PixelBuffer::make(
+                           header.width, u32(1), header.pixel_format(), usize(128))
+                    .unwrap();
+            };
+            auto expected = row(), actual = row();
+            for (u32 y {}; y < header.height; ++y) {
+                ASSERT_TRUE(first.read_row(expected.view_mut().bytes).is_ok());
+                ASSERT_TRUE(second.read_row(actual.view_mut().bytes).is_ok());
+                // At 1/8 scale chroma uses the original subsampling in the compact multi-scan path.
+                if (scale != Scale::Eighth || pair.sequential != ycbcr420_restart) {
+                    EXPECT_EQ(actual.bytes(), expected.bytes());
+                }
+            }
+            EXPECT_TRUE(first.finish().is_ok());
+            EXPECT_TRUE(second.finish().is_ok());
+            EXPECT_EQ(second.buffer_usage().coefficient_bytes, usize());
+        }
+    }
+}
+
+TEST(JpegStream, ProgressiveEighthRowsKeepOnlyDcAndRefinementPositions) {
+    // 10000 x 5000 gray, one zero DC code and one AC EOB per block.
+    Vec<u8> bytes;
+    bytes.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
+    bytes.resize(bytes.len() + usize(64), u8(1));
+    bytes.extend_from_slice("\xff\xc2\x00\x0b\x08\x13\x88\x27\x10\x01\x01\x11\x00"
+                            "\xff\xc4\x00\x26"_bytes);
+    for (const auto table : { u8(0), u8(16) }) {
+        bytes.push(u8(table));
+        bytes.push(u8(1));
+        bytes.resize(bytes.len() + usize(16), u8());
+    }
+    constexpr usize blocks(1250 * 625);
+    for (auto scan : { "\xff\xda\x00\x08\x01\x01\x00\x00\x00\x00"_bytes,
+                       "\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x00"_bytes }) {
+        bytes.extend_from_slice(scan);
+        bytes.resize(bytes.len() + blocks / usize(8), u8());
+        bytes.push(u8(0x3f));
+    }
+    bytes.extend_from_slice("\xff\xd9"_bytes);
+    constexpr auto peak = blocks * usize(sizeof(rstd::int32_t) + sizeof(rstd::uint64_t));
+    for (const auto shortage : { usize(), usize(1) }) {
+        usize position {};
+        auto  decoder = stream(bytes.as_slice(),
+                               position,
+                               usize(3072),
+                               { .max_coefficient_bytes = peak - shortage,
+                                 .max_output_bytes      = usize(),
+                                 .require_eof           = true },
+                               usize::MAX,
+                               usize(10 * 1024 * 1024))
+                            .unwrap();
+        ASSERT_TRUE(decoder.set_scale(lijpeg::Scale::Eighth).is_ok());
+        ASSERT_EQ(decoder.output_info().width, u32(1250));
+        ASSERT_EQ(decoder.output_info().height, u32(625));
+        if (shortage != usize()) {
+            auto limited = decoder.finish();
+            ASSERT_TRUE(limited.is_err());
+            EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
+            continue;
+        }
+        array<u8, 1250> row;
+        for (unsigned y = 0; y < 625; ++y) {
+            ASSERT_TRUE(decoder.read_row(row.as_mut_slice()).is_ok());
+            EXPECT_EQ(row[usize(y)], u8(128));
+        }
+        EXPECT_EQ(decoder.buffer_usage().coefficient_bytes, blocks * usize(sizeof(rstd::int32_t)));
+        ASSERT_TRUE(decoder.finish().is_ok());
+        EXPECT_EQ(position, bytes.len());
+    }
+}
+
+TEST(JpegStream, Progressive420RowsFitUhdWorkingLimit) {
+    Vec<u8> bytes;
+    bytes.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
+    bytes.resize(bytes.len() + usize(64), u8(1));
+    bytes.extend_from_slice(
+        "\xff\xc2\x00\x11\x08\x08\x70\x0f\x00\x03\x01\x22\x00\x02\x11\x00\x03\x11\x00"
+        "\xff\xc4\x00\x26"_bytes);
+    for (const auto table : { u8(0), u8(16) }) {
+        bytes.push(u8(table));
+        bytes.push(u8(1));
+        bytes.resize(bytes.len() + usize(16), u8());
+    }
+    constexpr usize mcus(240 * 135);
+    bytes.extend_from_slice("\xff\xda\x00\x0c\x03\x01\x00\x02\x00\x03\x00\x00\x00\x00"_bytes);
+    bytes.resize(bytes.len() + mcus * usize(6) / usize(8), u8());
+    for (unsigned c = 1; c <= 3; ++c) {
+        bytes.extend_from_slice("\xff\xda\x00\x08\x01"_bytes);
+        bytes.push(u8(c));
+        bytes.extend_from_slice("\x00\x01\x3f\x00"_bytes);
+        bytes.resize(bytes.len() + mcus * usize(c == 1 ? 4 : 1) / usize(8), u8());
+    }
+    bytes.extend_from_slice("\xff\xd9"_bytes);
+    usize position {};
+    auto  decoder = stream(bytes.as_slice(),
+                           position,
+                           usize(3072),
+                           { .max_output_bytes = usize(), .account_fixed_working_bytes = true },
+                           usize::MAX,
+                           usize(64 * 1024 * 1024))
+                        .unwrap();
+    ASSERT_TRUE(decoder.set_scale(lijpeg::Scale::Half).is_ok());
+    ASSERT_TRUE(decoder.reserve_working_bytes(usize(2 * 1024 * 1024)).is_ok());
+    ASSERT_EQ(decoder.output_info().width, u32(1920));
+    ASSERT_EQ(decoder.output_info().height, u32(1080));
+    array<u8, 1920 * 3> row;
+    for (unsigned y = 0; y < 1080; ++y) {
+        ASSERT_TRUE(decoder.read_row(row.as_mut_slice()).is_ok());
+        EXPECT_EQ(row[usize(y)], u8(128));
+    }
+    EXPECT_EQ(decoder.buffer_usage().coefficient_bytes,
+              mcus * usize(6 * 64 * sizeof(rstd::int32_t)));
+    ASSERT_TRUE(decoder.finish().is_ok());
+}
+
+TEST(JpegStream, MultiScanEighthChecksAllScansAndEoi) {
+    auto sample = progressive_refinement_sample();
+    for (const auto bytes : { sample.as_slice(), jpeg_fixtures::ycbcr420_progressive }) {
+        Vec<u8> extended;
+        extended.extend_from_slice(bytes);
+        extended.push(u8(0));
+        for (const auto length : { bytes.len() - usize(1), bytes.len(), bytes.len() + usize(1) }) {
+            usize position {};
+            auto  decoder = stream(extended.as_slice().subslice(usize(), length),
+                                   position,
+                                   usize(1),
+                                   { .require_eof = true })
+                                .unwrap();
+            ASSERT_TRUE(decoder.set_scale(lijpeg::Scale::Eighth).is_ok());
+            EXPECT_EQ(decoder.finish().is_ok(), length == bytes.len());
+        }
     }
 }
 

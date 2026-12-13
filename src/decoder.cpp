@@ -181,7 +181,7 @@ auto next_segment(Input& input, State& state, Option<usize> input_limit_without_
         return Ok(Segment { marker, {}, start, has_icc_profile });
     }
     auto payload = input.take(count);
-    if (payload.is_err() && ! frame.ac_masks.is_empty()) {
+    if (payload.is_err() && ! frame.ac_masks.is_empty() && ! frame.has_dc_storage()) {
         auto error = payload.unwrap_err();
         if (! error.is_Allocation()) return Err(segment_error(rstd::move(error), start));
         frame.ac_masks = {};
@@ -397,21 +397,22 @@ auto coefficients_fit(const Frame&     frame,
     return true;
 }
 
-auto allocate_ac_masks(Frame& frame, usize max_bytes) -> usize {
+auto allocate_ac_masks(Frame& frame, usize max_bytes) -> JpegResult<usize> {
     usize count {};
     for (unsigned i = 0; i < frame.count; ++i) {
         auto& component          = frame.components[usize(i)];
         component.ac_mask_offset = count;
-        count += component.coefficients.as_Blocks().values.len();
+        count += coefficient_blocks(frame, component, false);
     }
     const auto mask_size = usize(sizeof(AcMask));
     const auto limit     = max_bytes / mask_size;
-    if (count > limit) return {};
+    if (count > limit) return Err(Error::LimitExceeded());
     DecodeBuffer<AcMask> masks(frame.working.clone());
-    if (masks.try_reserve_exact(count).is_err() || masks.capacity() > limit) return {};
+    if (masks.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
+    if (masks.capacity() > limit) return Err(Error::LimitExceeded());
     masks.resize(count, AcMask {});
     frame.ac_masks = rstd::move(masks);
-    return frame.ac_masks.capacity() * mask_size;
+    return Ok(frame.ac_masks.capacity() * mask_size);
 }
 
 } // namespace
@@ -554,22 +555,19 @@ auto Decoder::decode() && -> JpegResult<Image> {
     return decode_frame(state_, bytes);
 }
 
-auto decode_frame(State&          state,
-                  Input&          input,
-                  Option<usize>   max_working_bytes,
-                  SharedAllocator output) -> JpegResult<Image> {
-    const auto& limits = state.limits;
-    auto&       frame  = state.frame;
-    if (max_working_bytes.is_none() && frame.mcu_rows > usize(1) &&
-        ScanReader::supports_rows(state)) {
-        // Full decode still applies the coefficient limit to the full-frame layout.
-        if (! coefficients_fit(frame, limits.max_coefficient_bytes, false))
-            return Err(Error::LimitExceeded());
-        return decode_baseline_rows(state, input, rstd::move(output));
-    }
+auto decode_coefficients(State& state, Input& input, Option<usize> max_working_bytes, bool dc_only)
+    -> JpegResult<usize> {
+    const auto&      limits = state.limits;
+    auto&            frame  = state.frame;
+    DcOnlyComponents compact;
+    if (dc_only)
+        for (unsigned i = 0; i < frame.count; ++i) compact.add(i);
     const auto working_budget = max_working_bytes.unwrap_or(usize::MAX);
     auto       allocated      = allocate_coefficients(
-        frame, rstd::min(limits.max_coefficient_bytes, working_budget - input.buffer_bytes()));
+        frame,
+        rstd::min(limits.max_coefficient_bytes, working_budget - input.buffer_bytes()),
+        false,
+        compact);
     if (allocated.is_err()) return Err(allocated.unwrap_err());
     const auto coefficients       = coefficient_bytes(frame);
     const auto after_coefficients = working_budget - coefficients;
@@ -589,15 +587,24 @@ auto decode_frame(State&          state,
                 auto space   = limits.max_coefficient_bytes.saturating_sub(coefficients);
                 if (max_working_bytes.is_some()) {
                     constexpr auto max_payload = usize(u16::MAX.to_primitive() - 2);
-                    // Keep room for a later segment to grow the reader buffer.
-                    const auto input_space = rstd::cmp::max(
-                        input.buffer_bytes(), rstd::min(max_payload, limits.max_input_bytes));
+                    // Optional masks can leave room for a later segment to grow the reader buffer.
+                    const auto input_space =
+                        dc_only ? input.buffer_bytes()
+                                : rstd::cmp::max(input.buffer_bytes(),
+                                                 rstd::min(max_payload, limits.max_input_bytes));
                     space = rstd::min(space, after_coefficients.saturating_sub(input_space));
                 }
-                const auto masks = allocate_ac_masks(frame, space);
-                if (masks != usize() && max_working_bytes.is_some() &&
-                    input.set_buffer_limit(after_coefficients - masks).is_err())
-                    frame.ac_masks = {};
+                auto masks = allocate_ac_masks(frame, space);
+                // DC storage has no AC values from which to reconstruct the refinement positions.
+                if (masks.is_err()) {
+                    if (dc_only) return Err(masks.unwrap_err().at(input.position()));
+                } else if (max_working_bytes.is_some()) {
+                    auto limited = input.set_buffer_limit(after_coefficients - masks.unwrap());
+                    if (limited.is_err()) {
+                        if (dc_only) return Err(limited.unwrap_err());
+                        frame.ac_masks = {};
+                    }
+                }
             }
             auto scan = decode_scan(state, input);
             if (scan.is_err()) return scan;
@@ -621,8 +628,24 @@ auto decode_frame(State&          state,
     for (unsigned i = 0; i < frame.count; ++i)
         if (frame.components[usize(i)].progression[usize()] < 0)
             return Err(Error::InvalidData().at(state.position));
+    return Ok(max_working_bytes.is_some() ? after_coefficients - input.buffer_bytes() : usize::MAX);
+}
+
+auto decode_frame(State&          state,
+                  Input&          input,
+                  Option<usize>   max_working_bytes,
+                  SharedAllocator output) -> JpegResult<Image> {
+    const auto& limits = state.limits;
+    auto&       frame  = state.frame;
+    if (max_working_bytes.is_none() && frame.mcu_rows > usize(1) &&
+        ScanReader::supports_rows(state)) {
+        // Full decode still applies the coefficient limit to the full-frame layout.
+        if (! coefficients_fit(frame, limits.max_coefficient_bytes, false))
+            return Err(Error::LimitExceeded());
+        return decode_baseline_rows(state, input, rstd::move(output));
+    }
     const auto render_budget =
-        max_working_bytes.is_some() ? after_coefficients - input.buffer_bytes() : usize::MAX;
+        rstd_try(decode_coefficients(state, input, max_working_bytes, false));
     auto pixels = render(frame, limits.max_output_bytes, render_budget, rstd::move(output));
     if (pixels.is_err()) return Err(pixels.unwrap_err());
     return Ok(Image { frame.header, pixels.unwrap() });

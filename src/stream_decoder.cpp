@@ -13,18 +13,18 @@ namespace lijpeg
 namespace
 {
 class RowSession {
-    State&        state_;
-    Input&        input_;
-    ScanReader    scan_;
-    BandRenderer  bands_;
-    Option<usize> working_limit_;
-    usize         output_row_ {};
+    State&             state_;
+    Input&             input_;
+    Option<ScanReader> scan_;
+    BandRenderer       bands_;
+    Option<usize>      working_limit_;
+    usize              output_row_ {}, bands_read_ {};
 
-    RowSession(State&        state,
-               Input&        input,
-               ScanReader    scan,
-               BandRenderer  bands,
-               Option<usize> working_limit)
+    RowSession(State&             state,
+               Input&             input,
+               Option<ScanReader> scan,
+               BandRenderer       bands,
+               Option<usize>      working_limit)
         : state_(state),
           input_(input),
           scan_(rstd::move(scan)),
@@ -42,6 +42,15 @@ public:
                      usize         coefficient_limit,
                      unsigned      block_size,
                      Option<usize> working_limit) -> JpegResult<RowSession> {
+        if (! ScanReader::supports_rows(state)) {
+            auto decoded = decode_coefficients(state, input, working_limit, block_size == 1);
+            if (decoded.is_err()) return Err(decoded.unwrap_err());
+            return Ok(RowSession(state,
+                                 input,
+                                 None(),
+                                 BandRenderer::prepare(state.frame, block_size),
+                                 working_limit));
+        }
         auto quantization = latch_quantization(state);
         if (quantization.is_err()) return Err(quantization.unwrap_err());
         const auto remaining = working_limit.unwrap_or(usize::MAX) - input.buffer_bytes();
@@ -61,7 +70,8 @@ public:
         }
         auto opened = ScanReader::open(state, input, true);
         if (opened.is_err()) return Err(opened.unwrap_err());
-        return Ok(RowSession(state, input, opened.unwrap(), rstd::move(bands), working_limit));
+        return Ok(
+            RowSession(state, input, Some(opened.unwrap()), rstd::move(bands), working_limit));
     }
 
     auto output_row() const noexcept -> usize { return output_row_; }
@@ -83,12 +93,18 @@ public:
     }
 
     auto read_row(mut_ref<u8[]> output) -> JpegResult<empty> {
-        const auto required = bands_.required_band(output_row_, scan_.rows());
-        while (scan_.rows_read() <= required) {
-            const auto band = scan_.rows_read();
-            auto       read = scan_.read_row();
-            if (read.is_err()) return read;
-            bands_.push(state_.frame, band);
+        const auto& frame = state_.frame;
+        const auto  count =
+            frame.count == 1 ? frame.components[usize()].blocks_high : frame.mcu_rows;
+        const auto required = bands_.required_band(output_row_, count);
+        while (bands_read_ <= required) {
+            if (scan_) {
+                auto read = scan_->read_row();
+                if (read.is_err()) return read;
+            }
+            bands_.push(
+                frame, bands_read_, scan_ ? CoefficientSource::Band : CoefficientSource::Frame);
+            ++bands_read_;
         }
         bands_.render_row(state_.frame, output_row_, output);
         ++output_row_;
@@ -96,18 +112,21 @@ public:
     }
 
     auto finish(bool require_eof) -> JpegResult<empty> {
-        bands_           = BandRenderer {};
-        auto input_limit = limit_input(coefficient_bytes(state_.frame));
-        if (input_limit.is_err()) return input_limit;
-        while (scan_.rows_read() < scan_.rows()) {
-            auto read = scan_.read_row();
-            if (read.is_err()) return read;
+        bands_ = BandRenderer {};
+        if (scan_) {
+            auto limited = limit_input(coefficient_bytes(state_.frame));
+            if (limited.is_err()) return limited;
+            while (scan_->rows_read() < scan_->rows()) {
+                auto read = scan_->read_row();
+                if (read.is_err()) return read;
+            }
+            auto done = scan_->finish();
+            if (done.is_err()) return done;
         }
-        auto done = scan_.finish();
-        if (done.is_err()) return done;
         for (unsigned c = 0; c < state_.frame.count; ++c)
             state_.frame.components[usize(c)].coefficients = {};
-        input_limit = limit_input(usize());
+        if (! scan_) return Ok(empty {});
+        auto input_limit = limit_input(usize());
         if (input_limit.is_err()) return input_limit;
         auto next = read_until_scan(state_, input_);
         if (next.is_err()) return Err(next.unwrap_err());
@@ -159,6 +178,7 @@ struct StreamDecoderState {
     bool               failed              = false;
     bool               complete            = false;
     bool               full_working_budget = false;
+    bool               row_mode            = false;
 
     StreamDecoderState(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> reader,
                        DecodeLimits                                           limits,
@@ -170,7 +190,9 @@ struct StreamDecoderState {
         state.frame.working = rstd::move(working);
     }
 
-    auto supports_rows() const noexcept -> bool { return ScanReader::supports_rows(state); }
+    auto supports_rows() const noexcept -> bool {
+        return row_mode || ScanReader::supports_rows(state);
+    }
 
     auto output_info() const noexcept -> Header {
         auto header   = state.frame.header;
@@ -263,8 +285,8 @@ auto StreamDecoder::set_scale(Scale scale) -> JpegResult<empty> {
     case Scale::Eighth: break;
     default: return Err(Error::Unsupported());
     }
-    if (scale != Scale::Full && ! (*state_)->supports_rows()) return Err(Error::Unsupported());
     (*state_)->block_size = 8 / static_cast<unsigned>(scale);
+    (*state_)->row_mode   = true;
     return Ok(empty {});
 }
 
