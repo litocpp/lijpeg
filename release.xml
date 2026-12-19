@@ -1,3 +1,11 @@
+<release version="0.1.2" date="2026-12-19">
+  <description>
+    <ul>
+      <li>Encode RGB8 and RGBA8 images as baseline JPEG with 4:2:0 chroma subsampling.</li>
+      <li>Write to an rstd output stream with configurable quality and output size limits.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-12-13">
   <description>
     <ul>
